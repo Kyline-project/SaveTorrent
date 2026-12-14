@@ -1,5 +1,7 @@
 pub mod config;
 pub mod models;
+pub mod os_adapter;
+pub mod quarantine;
 
 pub fn run() {
     tauri::Builder::default()

@@ -1,0 +1,49 @@
+pub mod linux;
+
+use crate::models::{AppSettings, AvCheckResult, EnvDiagnosticItem, EnvDiagnosticsReport, SandboxReport};
+use anyhow::Result;
+use std::path::{Path, PathBuf};
+
+/// Cross-platform abstraction for isolated per-session quarantine storage.
+/// Linux uses 0700/0600 permissions + O_NOFOLLOW; Windows port will use Restricted DACLs + FILE_FLAG_OPEN_REPARSE_POINT.
+pub trait QuarantineBackend: Send + Sync {
+    fn create_session(&self, root_dir: &Path, session_id: &str) -> Result<PathBuf>;
+    fn allocate_file_blob(&self, session_dir: &Path, file_id: usize, length: u64) -> Result<PathBuf>;
+    fn pread_blob(&self, session_dir: &Path, file_id: usize, offset: u64, buf: &mut [u8]) -> Result<()>;
+    fn pwrite_blob(&self, session_dir: &Path, file_id: usize, offset: u64, data: &[u8]) -> Result<()>;
+    fn blob_path(&self, session_dir: &Path, file_id: usize) -> PathBuf;
+    fn delete_blob(&self, session_dir: &Path, file_id: usize) -> Result<()>;
+    fn release_file(
+        &self,
+        session_dir: &Path,
+        file_id: usize,
+        release_root: &Path,
+        relative_target: &Path,
+    ) -> Result<PathBuf>;
+    fn purge_session(&self, session_dir: &Path) -> Result<()>;
+}
+
+/// Cross-platform abstraction for local signature antivirus engine.
+/// Linux: ClamAV (`clamdscan` / `clamscan`). Windows port: Defender (`MpCmdRun.exe`) / AMSI.
+pub trait AvScanner: Send + Sync {
+    fn engine_name(&self) -> &'static str;
+    fn health_check(&self) -> EnvDiagnosticItem;
+    fn scan_file(&self, path: &Path) -> Result<AvCheckResult>;
+}
+
+/// Cross-platform abstraction for Stage 2 dynamic behavioral sandbox.
+/// Linux: bubblewrap (`bwrap`) + optional Wine. Windows port: Windows Sandbox / AppContainer + Job Object.
+pub trait SandboxBackend: Send + Sync {
+    fn backend_name(&self) -> &'static str;
+    fn is_available(&self) -> bool;
+    fn run_file(
+        &self,
+        file_path: &Path,
+        original_file_name: &str,
+        settings: &AppSettings,
+    ) -> Result<SandboxReport>;
+}
+
+pub fn probe_environment(settings: &AppSettings) -> EnvDiagnosticsReport {
+    linux::probe_linux_environment(settings)
+}
