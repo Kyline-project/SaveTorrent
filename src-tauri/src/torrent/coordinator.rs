@@ -413,7 +413,13 @@ impl TorrentPipelineManager {
 
         let token = Uuid::new_v4().to_string();
         let info_hash = list_only.info_hash.as_string();
-        let report = analyze_torrent_info(list_only.info.info(), info_hash, token.clone());
+        let magnet_trackers_count = trimmed.matches("tr=").count();
+        let report = analyze_torrent_info(
+            list_only.info.info(),
+            info_hash,
+            token.clone(),
+            magnet_trackers_count,
+        );
         let torrent_bytes = Some(list_only.torrent_bytes.to_vec());
 
         self.precheck_cache.write().insert(
@@ -553,6 +559,7 @@ impl TorrentPipelineManager {
 
                             let mut finished_file = None;
                             if sm.snapshot.phase == SessionPhase::Downloading
+                                && !stats.file_progress.is_empty()
                                 && let Some(active_id) = sm.snapshot.active_file_id
                                 && let Some(f) = sm.snapshot.files.iter().find(|f| f.file_id == active_id)
                             {
@@ -564,6 +571,9 @@ impl TorrentPipelineManager {
                                         .cloned()
                                         .unwrap_or_else(|| f.display_name.clone());
                                     let blob_path = q_arc.blob_path(&sm.quarantine_session_dir, active_id);
+                                    if f.size_bytes == 0 && !blob_path.exists() {
+                                        let _ = q_arc.allocate_file_blob(&sm.quarantine_session_dir, active_id, 0);
+                                    }
                                     sm.mark_scanning(active_id);
                                     finished_file = Some((active_id, blob_path, raw_name));
                                 }
@@ -849,6 +859,9 @@ mod tests {
             info_hash: "a".repeat(40),
             total_size_bytes: 600,
             piece_length: 16384,
+            trackers_count: 1,
+            is_private: false,
+            tracker_warning: None,
             files: vec![
                 analyze_file_entry(0, "cover.png", 100, false),
                 analyze_file_entry(1, "helper.dll", 200, false),

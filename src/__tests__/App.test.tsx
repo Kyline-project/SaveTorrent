@@ -81,6 +81,45 @@ describe("SaveTorrent UI workflow", () => {
     expect(screen.getByText(/sudo pacman -S innoextract/i)).toBeInTheDocument();
   });
 
+  it("displays trackerless warning when .torrent has no announce tracker key", async () => {
+    vi.mocked(api.precheckMagnet).mockResolvedValue({
+      precheckToken: "tok-notracker",
+      torrentName: "DHT_Only_Bundle",
+      infoHash: "f".repeat(40),
+      totalSizeBytes: 2048,
+      pieceLength: 16384,
+      trackersCount: 0,
+      isPrivate: false,
+      trackerWarning:
+        "В .torrent-файле отсутствует ключ трекера (announce) — поиск пиров возможен только через DHT.",
+      files: [
+        {
+          fileId: 0,
+          rawPath: "notes.txt",
+          sanitizedRelativePath: "notes.txt",
+          displayName: "notes.txt",
+          sizeBytes: 2048,
+          extension: "txt",
+          precheckStatus: "green",
+          recommendedSelected: true,
+          dependencyHint: null,
+          alerts: [],
+        },
+      ],
+    });
+
+    render(<App />);
+    const input = await screen.findByPlaceholderText(/magnet:\?xt=urn:btih:/i);
+    fireEvent.change(input, {
+      target: { value: "magnet:?xt=urn:btih:ffffffffffffffffffffffffffffffffffffffff" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Проверить Magnet/i }));
+
+    expect(
+      await screen.findByText(/отсутствует ключ трекера \(announce\)/i)
+    ).toBeInTheDocument();
+  });
+
   it("handles Red threat auto-pause prompt with dependency warning and exclusion action", async () => {
     const pausedSnap: DownloadSessionSnapshot = {
       sessionId: "sess-1",

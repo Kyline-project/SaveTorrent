@@ -32,7 +32,6 @@ tempfile = "3"
 # BitTorrent & Bencode
 librqbit = { version = "9.1.0", default-features = false, features = ["default-tls", "disable-upload"] }
 librqbit-core = { version = "9.1.0", default-features = false }
-bendy = "0.6"
 
 # Static Binary, Archive & MIME Analysis
 infer = "0.22"
@@ -55,3 +54,7 @@ reqwest = { version = "0.13", default-features = false, features = ["default-tls
 [target.'cfg(unix)'.dependencies]
 nix = { version = "0.30", features = ["fs", "process", "signal", "resource"] }
 libc = "0.2"
+
+[dev-dependencies]
+bendy = "0.6"
+

@@ -50,6 +50,9 @@ export interface PrecheckReport {
   infoHash: string;
   totalSizeBytes: number;
   pieceLength: number;
+  trackersCount: number;
+  isPrivate: boolean;
+  trackerWarning: string | null;
   files: PrecheckFileEntry[];
 }
 

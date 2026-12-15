@@ -228,6 +228,7 @@ pub fn analyze_torrent_info<BufType: AsRef<[u8]>>(
     info: &TorrentMetaV1Info<BufType>,
     info_hash: String,
     precheck_token: String,
+    trackers_count: usize,
 ) -> PrecheckReport {
     let torrent_name = info
         .name
@@ -272,12 +273,31 @@ pub fn analyze_torrent_info<BufType: AsRef<[u8]>>(
         entries.push(analyze_file_entry(0, &torrent_name, len, is_symlink));
     }
 
+    let tracker_warning = if trackers_count == 0 {
+        if info.private {
+            Some(
+                "Торрент помечен как приватный (private=1), но не содержит ключа трекера (announce / announce-list): в закрытых раздачах DHT отключён, поэтому поиск пиров без трекера невозможен."
+                    .to_string(),
+            )
+        } else {
+            Some(
+                "В .torrent-файле отсутствует ключ трекера (announce / announce-list) — поиск пиров будет выполняться только через распределённую сеть DHT."
+                    .to_string(),
+            )
+        }
+    } else {
+        None
+    };
+
     PrecheckReport {
         precheck_token,
         torrent_name,
         info_hash,
         total_size_bytes,
         piece_length: u64::from(info.piece_length),
+        trackers_count,
+        is_private: info.private,
+        tracker_warning,
         files: entries,
     }
 }
@@ -286,10 +306,15 @@ pub fn analyze_torrent_bytes(torrent_bytes: &[u8], precheck_token: String) -> Re
     let parsed = torrent_from_bytes(torrent_bytes)
         .map_err(|e| anyhow::anyhow!("Ошибка разбора Bencode .torrent-файла: {e}"))?;
     let info_hash = parsed.info_hash.as_string();
+    let trackers_count = parsed
+        .iter_announce()
+        .filter(|u| !u.as_ref().is_empty())
+        .count();
     Ok(analyze_torrent_info(
         &parsed.info.data,
         info_hash,
         precheck_token,
+        trackers_count,
     ))
 }
 

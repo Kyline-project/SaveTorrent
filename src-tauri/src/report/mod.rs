@@ -123,6 +123,9 @@ mod tests {
             info_hash: "b".repeat(40),
             total_size_bytes: 100,
             piece_length: 16384,
+            trackers_count: 1,
+            is_private: false,
+            tracker_warning: None,
             files: vec![
                 analyze_file_entry(0, "media/clip.png", 17, false),
                 analyze_file_entry(1, "tools/tool_a.exe", 21, false),

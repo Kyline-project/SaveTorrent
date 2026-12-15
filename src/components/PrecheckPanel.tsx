@@ -195,7 +195,7 @@ export const PrecheckPanel: React.FC<Props> = ({
               >
                 Info-Hash: {precheck.infoHash} • Общий размер:{" "}
                 {formatBytes(precheck.totalSizeBytes)} • Файлов:{" "}
-                {precheck.files.length}
+                {precheck.files.length} • Трекеров: {precheck.trackersCount}
               </div>
             </div>
             <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap" }}>
@@ -210,6 +210,12 @@ export const PrecheckPanel: React.FC<Props> = ({
               </button>
             </div>
           </div>
+
+          {precheck.trackerWarning && (
+            <div className="dep-warning" role="status">
+              <strong>Метаданные трекеров:</strong> {precheck.trackerWarning}
+            </div>
+          )}
 
           <div style={{ overflowX: "auto" }}>
             <table className="file-table">

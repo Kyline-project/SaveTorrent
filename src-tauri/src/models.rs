@@ -85,6 +85,9 @@ pub struct PrecheckReport {
     pub info_hash: String,
     pub total_size_bytes: u64,
     pub piece_length: u64,
+    pub trackers_count: usize,
+    pub is_private: bool,
+    pub tracker_warning: Option<String>,
     pub files: Vec<PrecheckFileEntry>,
 }
 
