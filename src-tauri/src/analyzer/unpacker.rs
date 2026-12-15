@@ -10,7 +10,9 @@ use sevenz_rust2::{ArchiveReader, Password};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 use tempfile::tempdir;
 
 const MAX_RECURSION_DEPTH: usize = 3;
@@ -347,6 +349,54 @@ fn unpack_msi_streams(
     Ok(())
 }
 
+fn run_bounded_unpack_cmd(cmd: &mut Command) -> Result<(bool, String)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    #[cfg(unix)]
+    unsafe {
+        use std::os::unix::process::CommandExt;
+        cmd.pre_exec(|| {
+            let lim = libc::rlimit {
+                rlim_cur: MAX_TOTAL_UNPACKED_BYTES,
+                rlim_max: MAX_TOTAL_UNPACKED_BYTES,
+            };
+            let _ = libc::setrlimit(libc::RLIMIT_FSIZE, &lim);
+            Ok(())
+        });
+    }
+
+    let mut child = cmd.spawn()?;
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let mut s = String::new();
+            let _ = (&mut err).take(16384).read_to_string(&mut s);
+            let _ = std::io::copy(&mut err, &mut std::io::sink());
+            s
+        })
+    });
+
+    let started = Instant::now();
+    let timeout = Duration::from_secs(15);
+    let ok = loop {
+        if let Some(st) = child.try_wait()? {
+            break st.success();
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok((false, "timeout".to_string()));
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    let stderr_str = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok((ok, stderr_str))
+}
+
 fn unpack_via_external_cli(
     path: &Path,
     format_label: &str,
@@ -363,14 +413,13 @@ fn unpack_via_external_cli(
 
     let extracted_ok = if format_label == "Inno Setup Installer" {
         if let Some(inno) = find_executable("innoextract") {
-            Command::new(inno)
-                .arg("--extract")
+            let mut cmd = Command::new(inno);
+            cmd.arg("--extract")
                 .arg("--silent")
                 .arg("--output-dir")
                 .arg(tmp.path())
-                .arg(path)
-                .output()
-                .is_ok_and(|o| o.status.success())
+                .arg(path);
+            run_bounded_unpack_cmd(&mut cmd).is_ok_and(|(ok, _)| ok)
         } else {
             acc.status = acc.status.max_severity(SecurityStatus::Yellow);
             acc.notes.push(
@@ -380,23 +429,22 @@ fn unpack_via_external_cli(
             return Ok(());
         }
     } else if let Some(sz) = find_executable("7z").or_else(|| find_executable("7zz")) {
-        let out = Command::new(sz)
-            .arg("x")
+        let mut cmd = Command::new(sz);
+        cmd.arg("x")
             .arg("-y")
             .arg("-p")
             .arg(format!("-o{}", tmp.path().display()))
-            .arg(path)
-            .output();
-        match out {
-            Ok(o) if o.status.success() => true,
-            Ok(o) => {
-                let stderr = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
+            .arg(path);
+        match run_bounded_unpack_cmd(&mut cmd) {
+            Ok((true, _)) => true,
+            Ok((false, stderr_raw)) => {
+                let stderr = stderr_raw.to_ascii_lowercase();
                 if stderr.contains("password") || stderr.contains("encrypted") || stderr.contains("wrong password") {
                     acc.encrypted_or_unreadable = true;
                 }
                 acc.status = acc.status.max_severity(SecurityStatus::Yellow);
                 acc.notes.push(format!(
-                    "7z не смог распаковать {format_label} (возможно архив защищён паролем)."
+                    "7z не смог распаковать {format_label} (возможно архив защищён паролем или превышен лимит)."
                 ));
                 return Ok(());
             }
@@ -405,22 +453,18 @@ fn unpack_via_external_cli(
     } else if format_label != "NSIS Installer"
         && let Some(bsdtar) = find_executable("bsdtar")
     {
-        let out = Command::new(bsdtar)
-            .arg("-xf")
-            .arg(path)
-            .arg("-C")
-            .arg(tmp.path())
-            .output();
-        match out {
-            Ok(o) if o.status.success() => true,
-            Ok(o) => {
-                let stderr = String::from_utf8_lossy(&o.stderr).to_ascii_lowercase();
+        let mut cmd = Command::new(bsdtar);
+        cmd.arg("-xf").arg(path).arg("-C").arg(tmp.path());
+        match run_bounded_unpack_cmd(&mut cmd) {
+            Ok((true, _)) => true,
+            Ok((false, stderr_raw)) => {
+                let stderr = stderr_raw.to_ascii_lowercase();
                 if stderr.contains("passphrase") || stderr.contains("encrypted") {
                     acc.encrypted_or_unreadable = true;
                 }
                 acc.status = acc.status.max_severity(SecurityStatus::Yellow);
                 acc.notes.push(format!(
-                    "bsdtar не смог распаковать {format_label} (возможно архив защищён паролем)."
+                    "bsdtar не смог распаковать {format_label} (возможно архив защищён паролем или превышен лимит)."
                 ));
                 return Ok(());
             }

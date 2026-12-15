@@ -189,7 +189,7 @@ impl QueueStateMachine {
 
         if let Some(f) = self.snapshot.files.iter_mut().find(|f| f.file_id == file_id) {
             f.downloaded_bytes = f.size_bytes;
-            f.effective_status = f.precheck_status.max_severity(status);
+            f.effective_status = f.effective_status.max_severity(status);
             f.stage1 = Some(report);
 
             match status {
@@ -298,7 +298,14 @@ impl QueueStateMachine {
     pub fn attach_sandbox_report(&mut self, file_id: usize, report: SandboxReport) {
         if let Some(f) = self.snapshot.files.iter_mut().find(|f| f.file_id == file_id) {
             f.effective_status = f.effective_status.max_severity(report.status);
-            if report.status == SecurityStatus::Red && f.state == FileStageState::Clean {
+            if report.status == SecurityStatus::Red
+                && !matches!(
+                    f.state,
+                    FileStageState::Excluded
+                        | FileStageState::DeletedInQuarantine
+                        | FileStageState::Released
+                )
+            {
                 f.state = FileStageState::Threat;
             } else if report.status == SecurityStatus::Yellow && f.state == FileStageState::Clean {
                 f.state = FileStageState::Suspicious;
@@ -447,6 +454,11 @@ impl TorrentPipelineManager {
         F: Fn(DownloadSessionSnapshot) + Send + Sync + 'static,
     {
         self.shutdown_active_runtime().await;
+        if let Some(prev_sm) = self.state_machine.write().take() {
+            let _ = self
+                .quarantine
+                .purge_session(&prev_sm.quarantine_session_dir);
+        }
 
         let (precheck, payload) = self
             .precheck_cache
@@ -585,16 +597,39 @@ impl TorrentPipelineManager {
                         if let Some((fid, blob_path, raw_name)) = ready_to_scan {
                             match run_stage1_pipeline(&blob_path, &raw_name, &settings).await {
                                 Ok(stage1_report) => {
-                                    let (phase, next_set) = {
+                                    let verdict_outcome = {
                                         let mut guard = sm_arc.write();
                                         let Some(sm) = guard.as_mut() else { break };
-                                        sm.apply_stage1_verdict(fid, stage1_report);
-                                        on_update(sm.snapshot.clone());
-                                        (sm.snapshot.phase, sm.active_only_files_set())
+                                        if matches!(
+                                            sm.snapshot.phase,
+                                            SessionPhase::Aborted
+                                                | SessionPhase::Released
+                                                | SessionPhase::Error
+                                        ) {
+                                            None
+                                        } else {
+                                            let was_user_paused =
+                                                sm.snapshot.phase == SessionPhase::PausedByUser;
+                                            sm.apply_stage1_verdict(fid, stage1_report);
+                                            if was_user_paused
+                                                && sm.snapshot.phase == SessionPhase::Downloading
+                                            {
+                                                sm.snapshot.phase = SessionPhase::PausedByUser;
+                                                sm.snapshot.download_speed_bps = 0;
+                                            }
+                                            on_update(sm.snapshot.clone());
+                                            Some((sm.snapshot.phase, sm.active_only_files_set()))
+                                        }
+                                    };
+
+                                    let Some((phase, next_set)) = verdict_outcome else {
+                                        break;
                                     };
 
                                     match phase {
-                                        SessionPhase::PausedOnThreat | SessionPhase::AwaitingRelease => {
+                                        SessionPhase::PausedOnThreat
+                                        | SessionPhase::AwaitingRelease
+                                        | SessionPhase::PausedByUser => {
                                             let _ = rqbit_session.pause(&handle).await;
                                         }
                                         SessionPhase::Downloading => {
@@ -685,22 +720,31 @@ impl TorrentPipelineManager {
     }
 
     pub async fn set_user_paused(&self, paused: bool) -> Result<DownloadSessionSnapshot> {
-        if let Some(rt) = self.live_runtime.lock().await.as_ref() {
-            if paused {
+        let (should_call_engine, snap) = {
+            let mut guard = self.state_machine.write();
+            let sm = guard.as_mut().context("Нет активной сессии")?;
+            if paused && sm.snapshot.phase == SessionPhase::Downloading {
+                sm.snapshot.phase = SessionPhase::PausedByUser;
+                sm.snapshot.download_speed_bps = 0;
+                (Some(true), sm.snapshot.clone())
+            } else if !paused && sm.snapshot.phase == SessionPhase::PausedByUser {
+                sm.snapshot.phase = SessionPhase::Downloading;
+                (Some(false), sm.snapshot.clone())
+            } else {
+                (None, sm.snapshot.clone())
+            }
+        };
+
+        if let Some(do_pause) = should_call_engine
+            && let Some(rt) = self.live_runtime.lock().await.as_ref()
+        {
+            if do_pause {
                 let _ = rt.session.pause(&rt.handle).await;
             } else {
                 let _ = rt.session.unpause(&rt.handle).await;
             }
         }
-        let mut guard = self.state_machine.write();
-        let sm = guard.as_mut().context("Нет активной сессии")?;
-        if paused && sm.snapshot.phase == SessionPhase::Downloading {
-            sm.snapshot.phase = SessionPhase::PausedByUser;
-            sm.snapshot.download_speed_bps = 0;
-        } else if !paused && sm.snapshot.phase == SessionPhase::PausedByUser {
-            sm.snapshot.phase = SessionPhase::Downloading;
-        }
-        Ok(sm.snapshot.clone())
+        Ok(snap)
     }
 
     pub async fn emergency_abort_and_purge(&self) -> Result<DownloadSessionSnapshot> {
@@ -736,9 +780,13 @@ impl TorrentPipelineManager {
                 .context("Файл не найден в текущей раздаче")?;
             if matches!(
                 file.state,
-                FileStageState::Excluded | FileStageState::DeletedInQuarantine | FileStageState::Queued
+                FileStageState::Excluded
+                    | FileStageState::DeletedInQuarantine
+                    | FileStageState::Queued
+                    | FileStageState::Downloading
+                    | FileStageState::Scanning
             ) {
-                bail!("Файл ещё не скачан в карантин или уже удалён");
+                bail!("Файл ещё не прошёл первичное сканирование Этапа 1 или уже удалён");
             }
             let blob = self.quarantine.blob_path(&sm.quarantine_session_dir, file_id);
             let name = sm
@@ -914,5 +962,54 @@ mod tests {
         sm.apply_stage1_verdict(2, dummy_stage1(SecurityStatus::Yellow, "Heuristic warning"));
         assert_eq!(sm.snapshot.files[2].state, FileStageState::Suspicious);
         assert_eq!(sm.snapshot.phase, SessionPhase::AwaitingRelease);
+    }
+
+    #[test]
+    fn sandbox_red_upgrades_suspicious_file_to_threat_state() {
+        let tmp = tempdir().unwrap();
+        let q_backend = LinuxQuarantineBackend::new();
+        let sess_dir = q_backend.create_session(tmp.path(), "s-sbx").unwrap();
+        q_backend.allocate_file_blob(&sess_dir, 0, 200).unwrap();
+
+        let precheck = PrecheckReport {
+            precheck_token: "t-sbx".to_string(),
+            torrent_name: "SandboxUpgrade".to_string(),
+            info_hash: "d".repeat(40),
+            total_size_bytes: 200,
+            piece_length: 16384,
+            trackers_count: 1,
+            is_private: false,
+            tracker_warning: None,
+            files: vec![analyze_file_entry(0, "setup.exe", 200, false)],
+        };
+
+        let mut sm =
+            QueueStateMachine::from_precheck("s-sbx".to_string(), &precheck, &[0], sess_dir)
+                .unwrap();
+        sm.apply_stage1_verdict(0, dummy_stage1(SecurityStatus::Yellow, "Unknown PE"));
+        assert_eq!(sm.snapshot.files[0].state, FileStageState::Suspicious);
+
+        let red_sbx = SandboxReport {
+            backend: "Linux bubblewrap (bwrap)".to_string(),
+            executed_command: "wine setup.exe".to_string(),
+            timed_out: false,
+            exit_code: Some(0),
+            duration_ms: 120,
+            spawned_processes: vec![],
+            file_changes: vec![],
+            network_attempts: vec![],
+            stdout_preview: String::new(),
+            stderr_preview: String::new(),
+            risk_flags: vec!["Persistence attempt".to_string()],
+            status: SecurityStatus::Red,
+            executed_at: "2026-12-15T00:00:00Z".to_string(),
+        };
+        sm.attach_sandbox_report(0, red_sbx);
+        assert_eq!(sm.snapshot.files[0].effective_status, SecurityStatus::Red);
+        assert_eq!(
+            sm.snapshot.files[0].state,
+            FileStageState::Threat,
+            "Red sandbox report on a Yellow file must transition state from Suspicious to Threat"
+        );
     }
 }

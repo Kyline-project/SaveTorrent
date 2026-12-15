@@ -48,7 +48,8 @@ export const FileReportCards: React.FC<Props> = ({
     f.state !== "excluded" &&
     f.state !== "deletedInQuarantine" &&
     f.state !== "queued" &&
-    f.state !== "downloading";
+    f.state !== "downloading" &&
+    f.state !== "scanning";
 
   return (
     <section className="panel" aria-label="Детальный отчёт по файлам">

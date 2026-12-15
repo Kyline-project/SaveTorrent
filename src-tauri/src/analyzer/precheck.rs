@@ -76,7 +76,11 @@ fn extract_final_extension(file_name: &str) -> Option<String> {
 fn detect_double_extension(file_name: &str) -> Option<(String, String)> {
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let clean: String = base.chars().filter(|c| !is_bidi_control(*c)).collect();
-    let parts: Vec<&str> = clean.split('.').filter(|s| !s.is_empty()).collect();
+    let parts: Vec<&str> = clean
+        .split('.')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
     if parts.len() < 3 {
         return None;
     }
@@ -504,6 +508,20 @@ mod tests {
             f7.alerts
                 .iter()
                 .any(|a| a.kind == PrecheckAlertKind::UnsafePath)
+        );
+    }
+
+    #[test]
+    fn detects_whitespace_padded_double_extension_lures() {
+        let entry = analyze_file_entry(0, "Feature_Movie.mkv                    .exe", 900_000, false);
+        assert_eq!(entry.precheck_status, SecurityStatus::Red);
+        assert!(!entry.recommended_selected);
+        assert!(
+            entry
+                .alerts
+                .iter()
+                .any(|a| a.kind == PrecheckAlertKind::DoubleExtension),
+            "space-padded double extension lure must be caught as DoubleExtension"
         );
     }
 }

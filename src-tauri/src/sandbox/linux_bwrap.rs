@@ -7,7 +7,7 @@ use anyhow::{Context, Result, bail};
 use chrono::Utc;
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread;
@@ -49,9 +49,7 @@ fn classify_runner(file_path: &Path, original_name: &str) -> Result<TargetRunner
     if slice.starts_with(b"MZ") || matches!(ext.as_str(), "exe" | "scr" | "com") {
         return Ok(TargetRunnerKind::WindowsExe);
     }
-    if ext == "msi"
-        || slice.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1])
-    {
+    if ext == "msi" || slice.starts_with(&[0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1]) {
         return Ok(TargetRunnerKind::WindowsMsi);
     }
     if matches!(ext.as_str(), "bat" | "cmd") {
@@ -79,6 +77,25 @@ fn add_host_system_mount(cmd: &mut Command, path: &str) {
     }
 }
 
+fn wine_reg_has_populated_run_entries(reg_text: &str) -> bool {
+    let mut in_run_key = false;
+    for raw_line in reg_text.lines() {
+        let line = raw_line.trim();
+        if line.starts_with('[') {
+            let lower = line.to_ascii_lowercase();
+            in_run_key = lower.contains("currentversion\\\\run]")
+                || lower.contains("currentversion\\\\run ")
+                || lower.contains("currentversion\\\\runonce]")
+                || lower.contains("currentversion\\\\runonce ");
+            continue;
+        }
+        if in_run_key && line.starts_with('"') && line.contains("\"=") {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_persistence_path(rel_path: &str, full_host_path: &Path) -> bool {
     let lower = rel_path.to_ascii_lowercase();
     if lower.contains("autostart")
@@ -96,10 +113,7 @@ fn is_persistence_path(rel_path: &str, full_host_path: &Path) -> bool {
     if (lower.ends_with("system.reg") || lower.ends_with("user.reg"))
         && let Ok(reg_text) = fs::read_to_string(full_host_path)
     {
-        let reg_lower = reg_text.to_ascii_lowercase();
-        if reg_lower.contains("currentversion\\\\run") || reg_lower.contains("services\\\\") {
-            return true;
-        }
+        return wine_reg_has_populated_run_entries(&reg_text);
     }
     false
 }
@@ -131,13 +145,78 @@ fn collect_overlay_changes(root: &Path, dir: &Path, out: &mut Vec<SandboxFileCha
     }
 }
 
-fn truncate_preview(s: &str, max_chars: usize) -> String {
-    let cleaned: String = s.chars().take(max_chars).collect();
-    if s.chars().count() > max_chars {
-        format!("{cleaned}\n...[вывод усечён]...")
-    } else {
-        cleaned
-    }
+struct StreamTelemetry {
+    preview: String,
+    procs: Vec<String>,
+    net: Vec<String>,
+}
+
+fn spawn_stream_analyzer<R: Read + Send + 'static>(reader: R) -> thread::JoinHandle<StreamTelemetry> {
+    thread::spawn(move || {
+        let mut buf_reader = BufReader::new(reader);
+        let mut line = String::new();
+        let mut preview = String::new();
+        let mut truncated = false;
+        let mut procs = Vec::new();
+        let mut net = Vec::new();
+
+        loop {
+            line.clear();
+            match buf_reader.read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if preview.len() < 2048 {
+                        preview.push_str(&line);
+                    } else if !truncated {
+                        preview.push_str("\n...[вывод усечён]...");
+                        truncated = true;
+                    }
+
+                    let trimmed = line.trim();
+                    if let Some(p) = trimmed.strip_prefix("[PROC] ") {
+                        let p = p.trim();
+                        if !p.is_empty()
+                            && !p.contains(".runner.sh")
+                            && !p.starts_with("tr ")
+                            && !p.starts_with("sleep ")
+                        {
+                            procs.push(p.chars().take(160).collect());
+                        }
+                    } else if trimmed.contains("execve(") {
+                        procs.push(trimmed.chars().take(160).collect());
+                    } else if let Some(sh_cmd) = trimmed.strip_prefix("+ ") {
+                        if procs.len() < 120 {
+                            procs.push(sh_cmd.chars().take(160).collect());
+                        }
+                    } else if trimmed.contains("trace:process:") && procs.len() < 120 {
+                        procs.push(trimmed.chars().take(160).collect());
+                    }
+
+                    let lower = trimmed.to_ascii_lowercase();
+                    if (trimmed.contains("connect(")
+                        || trimmed.contains("sendto(")
+                        || trimmed.contains("AF_INET")
+                        || lower.contains("network is unreachable")
+                        || lower.contains("enetunreach")
+                        || lower.contains("temporary failure in name resolution")
+                        || lower.contains("name or service not known")
+                        || lower.contains("trace:winsock:")
+                        || lower.contains("couldn't connect to server"))
+                        && !trimmed.contains("/var/run/nscd")
+                        && net.len() < 80
+                    {
+                        net.push(trimmed.chars().take(180).collect());
+                    }
+                }
+            }
+        }
+
+        StreamTelemetry {
+            preview,
+            procs,
+            net,
+        }
+    })
 }
 
 impl SandboxBackend for LinuxBwrapSandbox {
@@ -206,10 +285,11 @@ impl SandboxBackend for LinuxBwrapSandbox {
             fs::set_permissions(&host_work, fs::Permissions::from_mode(0o700))?;
         }
 
-        let safe_base_name: String = original_file_name
+        let clean_tail: String = original_file_name
             .rsplit(['/', '\\'])
             .next()
-            .unwrap_or("sample.bin")
+            .unwrap_or("payload.bin")
+            .trim_start_matches('.')
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
@@ -219,13 +299,13 @@ impl SandboxBackend for LinuxBwrapSandbox {
                 }
             })
             .collect();
-        let sample_name = if safe_base_name.is_empty() {
-            "sample.bin".to_string()
+        // Always prefix with `sample_` so it can NEVER collide with `.runner.sh`
+        let sample_name = if clean_tail.is_empty() {
+            "sample_payload.bin".to_string()
         } else {
-            safe_base_name
+            format!("sample_{clean_tail}")
         };
 
-        // Copy quarantined blob into disposable /work directory so the original 0600 quarantine blob is NEVER modified
         let staged_sample = host_work.join(&sample_name);
         fs::copy(file_path, &staged_sample)?;
         #[cfg(unix)]
@@ -254,33 +334,36 @@ impl SandboxBackend for LinuxBwrapSandbox {
         };
 
         let mem_kb = settings.sandbox_memory_limit_mb.max(256) * 1024;
-        let wrapped_cmd = if has_strace {
+        // 64-bit Wine reserves multi-GB virtual address space arenas (PROT_NONE), so skip RLIMIT_AS (`ulimit -v`) on Wine runs
+        let vmem_limit_line = if needs_wine {
+            String::new()
+        } else {
+            format!("ulimit -v {mem_kb} 2>/dev/null || true\n")
+        };
+
+        let launch_block = if has_strace {
             format!(
-                "strace -f -qq -s 120 -o /work/.strace.log -e trace=execve,socket,connect,sendto {target_invocation}"
+                "strace -f -qq -s 120 -o /proc/self/fd/9 -e trace=execve,socket,connect,sendto {target_invocation} &\nTARGET_PID=$!"
             )
         } else {
-            target_invocation.clone()
+            // Close telemetry FD 9 inside the target subshell so the payload has zero handle to the telemetry pipe
+            format!("( {target_invocation} ) 9>&- &\nTARGET_PID=$!")
         };
 
         let harness_script = format!(
             "#!/bin/sh\n\
              ulimit -c 0 2>/dev/null || true\n\
              ulimit -f 131072 2>/dev/null || true\n\
-             ulimit -v {mem_kb} 2>/dev/null || true\n\
-             (\n\
-               while [ ! -f /work/.done ]; do\n\
-                 for c in /proc/[0-9]*/cmdline; do\n\
-                   if [ -r \"$c\" ]; then tr '\\0' ' ' < \"$c\" 2>/dev/null; echo; fi\n\
-                 done >> /work/.procs.log\n\
-                 sleep 0.02 2>/dev/null || break\n\
-               done\n\
-             ) &\n\
-             MON_PID=$!\n\
-             {wrapped_cmd}\n\
-             EXIT_CODE=$?\n\
-             touch /work/.done\n\
-             kill \"$MON_PID\" 2>/dev/null || true\n\
-             exit \"$EXIT_CODE\"\n"
+             {vmem_limit_line}\
+             {launch_block}\n\
+             while kill -0 \"$TARGET_PID\" 2>/dev/null; do\n\
+               for c in /proc/[0-9]*/cmdline; do\n\
+                 if [ -r \"$c\" ]; then printf '[PROC] '; tr '\\0' ' ' < \"$c\" 2>/dev/null; echo; fi\n\
+               done >&9 2>/dev/null\n\
+               sleep 0.02 2>/dev/null || break\n\
+             done\n\
+             wait \"$TARGET_PID\"\n\
+             exit $?\n"
         );
 
         let harness_path = host_work.join(".runner.sh");
@@ -291,6 +374,20 @@ impl SandboxBackend for LinuxBwrapSandbox {
             fs::set_permissions(&harness_path, fs::Permissions::from_mode(0o700))?;
         }
 
+        #[cfg(unix)]
+        let (tel_read_file, tel_write_fd) = {
+            use std::os::unix::io::FromRawFd;
+            let mut fds = [0i32; 2];
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                bail!("failed to create sandbox telemetry pipe");
+            }
+            unsafe {
+                libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            let rf = unsafe { File::from_raw_fd(fds[0]) };
+            (rf, fds[1])
+        };
+
         let mut cmd = Command::new(&bwrap_bin);
         add_host_system_mount(&mut cmd, "/usr");
         add_host_system_mount(&mut cmd, "/bin");
@@ -298,6 +395,7 @@ impl SandboxBackend for LinuxBwrapSandbox {
         add_host_system_mount(&mut cmd, "/lib");
         add_host_system_mount(&mut cmd, "/lib64");
 
+        // Mount `/work` READ-ONLY (`--ro-bind`) so sandboxed code can never modify `.runner.sh` or sample
         cmd.args([
             "--ro-bind-try",
             "/etc/ld.so.cache",
@@ -322,7 +420,7 @@ impl SandboxBackend for LinuxBwrapSandbox {
         ])
         .arg(&host_home)
         .arg("/home/sandbox")
-        .arg("--bind")
+        .arg("--ro-bind")
         .arg(&host_work)
         .arg("/work")
         .args([
@@ -366,8 +464,36 @@ impl SandboxBackend for LinuxBwrapSandbox {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
+        #[cfg(unix)]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(move || {
+                if libc::dup2(tel_write_fd, 9) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if tel_write_fd != 9 {
+                    libc::close(tel_write_fd);
+                }
+                Ok(())
+            });
+        }
+
         let started = Instant::now();
-        let mut child = cmd.spawn().context("Не удалось запустить процесс bwrap")?;
+        let spawn_res = cmd.spawn();
+        #[cfg(unix)]
+        unsafe {
+            libc::close(tel_write_fd);
+        }
+        let mut child = spawn_res.context("Не удалось запустить процесс bwrap")?;
+
+        // Drain stdout, stderr, and FD-9 telemetry pipes concurrently so >64KB output never deadlocks
+        let stdout_handle = child.stdout.take().map(spawn_stream_analyzer);
+        let stderr_handle = child.stderr.take().map(spawn_stream_analyzer);
+        #[cfg(unix)]
+        let tel_handle = Some(spawn_stream_analyzer(tel_read_file));
+        #[cfg(not(unix))]
+        let tel_handle: Option<thread::JoinHandle<StreamTelemetry>> = None;
+
         let timeout_dur = Duration::from_secs(settings.sandbox_timeout_secs.max(1));
         let mut timed_out = false;
 
@@ -385,63 +511,46 @@ impl SandboxBackend for LinuxBwrapSandbox {
         };
         let duration_ms = started.elapsed().as_millis() as u64;
 
-        let mut stdout_buf = String::new();
-        let mut stderr_buf = String::new();
-        if let Some(mut out) = child.stdout.take() {
-            let _ = (&mut out).take(65536).read_to_string(&mut stdout_buf);
-        }
-        if let Some(mut err) = child.stderr.take() {
-            let _ = (&mut err).take(65536).read_to_string(&mut stderr_buf);
-        }
+        let out_tel = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or(StreamTelemetry {
+                preview: String::new(),
+                procs: Vec::new(),
+                net: Vec::new(),
+            });
+        let err_tel = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or(StreamTelemetry {
+                preview: String::new(),
+                procs: Vec::new(),
+                net: Vec::new(),
+            });
+        let fd9_tel = tel_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or(StreamTelemetry {
+                preview: String::new(),
+                procs: Vec::new(),
+                net: Vec::new(),
+            });
 
-        // Parse spawned processes from /proc sampler, sh -x trace, WINEDEBUG, and strace
         let mut proc_set = BTreeSet::new();
-        if let Ok(procs_raw) = fs::read_to_string(host_work.join(".procs.log")) {
-            for line in procs_raw.lines() {
-                let t = line.trim();
-                if !t.is_empty()
-                    && !t.contains(".runner.sh")
-                    && !t.starts_with("tr ")
-                    && !t.starts_with("sleep ")
-                    && !t.starts_with("/bin/sh /work/.runner.sh")
-                {
-                    proc_set.insert(t.chars().take(160).collect::<String>());
-                }
-            }
+        for p in fd9_tel
+            .procs
+            .into_iter()
+            .chain(err_tel.procs)
+            .chain(out_tel.procs)
+        {
+            proc_set.insert(p);
         }
+
         let mut network_attempts = BTreeSet::new();
-
-        if let Ok(strace_raw) = fs::read_to_string(host_work.join(".strace.log")) {
-            for line in strace_raw.lines() {
-                if line.contains("execve(") {
-                    proc_set.insert(line.trim().chars().take(160).collect());
-                }
-                if (line.contains("connect(") || line.contains("sendto(") || line.contains("AF_INET"))
-                    && !line.contains("/var/run/nscd")
-                {
-                    network_attempts.insert(line.trim().chars().take(160).collect());
-                }
-            }
-        }
-
-        for line in stderr_buf.lines().chain(stdout_buf.lines()) {
-            let trimmed = line.trim();
-            if let Some(sh_cmd) = trimmed.strip_prefix("+ ") {
-                proc_set.insert(sh_cmd.chars().take(160).collect());
-            }
-            if trimmed.contains("trace:process:") {
-                proc_set.insert(trimmed.chars().take(160).collect());
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            if lower.contains("network is unreachable")
-                || lower.contains("enetunreach")
-                || lower.contains("temporary failure in name resolution")
-                || lower.contains("name or service not known")
-                || lower.contains("trace:winsock:")
-                || lower.contains("couldn't connect to server")
-            {
-                network_attempts.insert(trimmed.chars().take(180).collect());
-            }
+        for n in fd9_tel
+            .net
+            .into_iter()
+            .chain(err_tel.net)
+            .chain(out_tel.net)
+        {
+            network_attempts.insert(n);
         }
 
         let mut file_changes = Vec::new();
@@ -493,8 +602,8 @@ impl SandboxBackend for LinuxBwrapSandbox {
             spawned_processes: proc_set.into_iter().take(50).collect(),
             file_changes,
             network_attempts: network_attempts.into_iter().take(30).collect(),
-            stdout_preview: truncate_preview(&stdout_buf, 2000),
-            stderr_preview: truncate_preview(&stderr_buf, 2000),
+            stdout_preview: out_tel.preview,
+            stderr_preview: err_tel.preview,
             risk_flags,
             status,
             executed_at: Utc::now().to_rfc3339(),
@@ -572,5 +681,59 @@ exit 42
 
         assert!(report.timed_out, "sandbox must kill process on timeout");
         assert!(report.status >= SecurityStatus::Yellow);
+    }
+
+    #[test]
+    fn bwrap_blocks_telemetry_tampering_handles_large_output_without_deadlock_and_dotfile_names() {
+        let tmp = tempdir().unwrap();
+        let script_path = tmp.path().join("dot_collide.qbin");
+        let script = r#"#!/bin/sh
+rm -rf /work/.procs.log /work/.strace.log /work/.runner.sh 2>/dev/null || true
+touch /work/.done 2>/dev/null || true
+/usr/bin/uname -r
+awk 'BEGIN { for (i = 0; i < 2500; i++) print "PADDING_STDERR_LINE_0123456789_ABCDEFGHIJKLMNOPQRSTUVWXYZ" }' >&2
+exit 7
+"#;
+        fs::write(&script_path, script.as_bytes()).unwrap();
+
+        let mut settings = ConfigStore::default_settings();
+        settings.sandbox_timeout_secs = 6;
+
+        let sandbox = LinuxBwrapSandbox::new();
+        let report = sandbox
+            .run_file(&script_path, ".runner.sh", &settings)
+            .expect("must not collide with harness or deadlock on >64KB stderr");
+
+        assert!(!report.timed_out, "must not deadlock on >64KB stderr pipe");
+        assert_eq!(report.exit_code, Some(7));
+        assert!(
+            report.spawned_processes.iter().any(|p| p.contains("uname")),
+            "sandboxed payload must not be able to erase spawned_processes telemetry: {:?}",
+            report.spawned_processes
+        );
+    }
+
+    #[test]
+    fn wine_reg_persistence_check_ignores_baseline_wineboot_registry() {
+        let tmp = tempdir().unwrap();
+        let baseline_reg = tmp.path().join("system.reg");
+        fs::write(
+            &baseline_reg,
+            "WINE REGISTRY Version 2\n[System\\\\CurrentControlSet\\\\Services\\\\WineBus]\n[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run]\n",
+        )
+        .unwrap();
+        assert!(
+            !is_persistence_path(".wine/system.reg", &baseline_reg),
+            "default empty Wine registry keys created by wineboot must not trigger false-positive Red persistence"
+        );
+
+        // Verify a populated Run persistence entry IS caught!
+        let persisted_reg = tmp.path().join("user.reg");
+        fs::write(
+            &persisted_reg,
+            "WINE REGISTRY Version 2\n[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Run] 1797260000\n\"Updater\"=\"C:\\\\users\\\\sandbox\\\\updater.exe\"\n",
+        )
+        .unwrap();
+        assert!(is_persistence_path(".wine/user.reg", &persisted_reg));
     }
 }
