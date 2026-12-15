@@ -1,6 +1,6 @@
 [package]
 name = "savetorrent"
-version = "0.1.0"
+version = "0.1.2"
 description = "SaveTorrent — Cross-platform quarantine & two-stage malware scanning BitTorrent manager"
 authors = ["SaveTorrent Team"]
 edition = "2024"

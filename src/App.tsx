@@ -188,7 +188,7 @@ export default function App() {
         <div className="brand">
           <ShieldIcon size={28} color="#10b981" />
           <div>
-            <div className="brand-title">SaveTorrent</div>
+            <div className="brand-title">SaveTorrent <span className="badge badge-neutral" style={{ marginLeft: "0.35rem", fontSize: "0.72rem" }}>beta 0.1.2</span></div>
             <div className="brand-sub">
               Карантинный BitTorrent-менеджер с двухэтапной проверкой (Linux + Wine/Proton Threat Model)
             </div>

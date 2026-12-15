@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SaveTorrent (beta 0.1.2)
+Comment=Карантинный BitTorrent-менеджер с двухэтапной антивирусной проверкой
+Exec=savetorrent
+Icon=savetorrent
+Terminal=false
+Categories=Network;FileTransfer;Security;
+MimeType=application/x-bittorrent;x-scheme-handler/magnet;
