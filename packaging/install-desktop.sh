@@ -31,6 +31,10 @@ if [[ -d "$SCRIPT_DIR/../src-tauri/icons" ]]; then
   install_icon "$ICON_DIR/128x128.png" "128x128"
   install_icon "$ICON_DIR/128x128@2x.png" "256x256"
   install_icon "$ICON_DIR/icon.png" "512x512"
+  if [[ -f "$ICON_DIR/icon.svg" ]]; then
+    mkdir -p "$HOME/.local/share/icons/hicolor/scalable/apps"
+    cp -f "$ICON_DIR/icon.svg" "$HOME/.local/share/icons/hicolor/scalable/apps/savetorrent.svg"
+  fi
 elif [[ -f "$SCRIPT_DIR/icon.png" ]]; then
   install_icon "$SCRIPT_DIR/icon.png" "128x128"
 fi
