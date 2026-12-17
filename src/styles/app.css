@@ -37,8 +37,8 @@
   --radius-sm: 4px;
   --radius-md: 6px;
 
-  --font-sans: "Inter", "Cantarell", "Noto Sans", system-ui, -apple-system, sans-serif;
-  --font-mono: "JetBrains Mono", "Fira Code", "DejaVu Sans Mono", ui-monospace, monospace;
+  --font-sans: "IBM Plex Sans", "Inter Variable", "Inter", "Geist", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "JetBrains Mono", "JetBrainsMono Nerd Font", "FiraCode Nerd Font", "Fira Code", "Cascadia Code", "Hack Nerd Font", ui-monospace, monospace;
 }
 
 * {
@@ -57,7 +57,16 @@ body,
   font-family: var(--font-sans);
   font-size: 13px;
   line-height: 1.45;
+  text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
 }
 
 code,
@@ -65,6 +74,8 @@ pre,
 .mono {
   font-family: var(--font-mono);
   font-size: 12px;
+  font-variant-ligatures: contextual;
+  font-feature-settings: "zero" 1;
 }
 
 .tabular {
