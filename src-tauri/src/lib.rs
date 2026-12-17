@@ -23,20 +23,33 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new())
         .invoke_handler(tauri::generate_handler![
+            commands::take_pending_launch_inputs,
             commands::get_env_diagnostics,
             commands::get_settings,
             commands::update_settings,
+            commands::toggle_alt_speed,
             commands::precheck_torrent_file,
             commands::precheck_torrent_bytes,
             commands::precheck_magnet,
             commands::start_quarantine_download,
             commands::get_session_snapshot,
+            commands::list_sessions,
+            commands::select_session,
+            commands::remove_session,
+            commands::add_category,
+            commands::set_session_category,
+            commands::set_session_tags,
+            commands::move_queue_position,
+            commands::set_session_speed_limit,
+            commands::add_tracker,
+            commands::remove_tracker,
             commands::set_download_paused,
             commands::resolve_threat_decision,
             commands::emergency_abort_and_purge,
             commands::run_file_in_sandbox,
             commands::release_verified_files,
             commands::export_report,
+            commands::create_torrent,
         ])
         .build(tauri::generate_context!())
         .expect("error while building SaveTorrent Tauri application");
@@ -47,15 +60,9 @@ pub fn run() {
             let state = app_handle.state::<AppState>();
             let pipeline = state.pipeline.clone();
             tauri::async_runtime::block_on(async move {
-                pipeline.shutdown_active_runtime().await;
+                pipeline.shutdown_all_runtimes().await;
             });
-            let guard = state.pipeline.state_machine().read();
-            if let Some(sm) = guard.as_ref() {
-                let _ = state
-                    .pipeline
-                    .quarantine_backend()
-                    .purge_session(&sm.quarantine_session_dir);
-            }
+            state.pipeline.purge_all_quarantines();
         }
     });
 }

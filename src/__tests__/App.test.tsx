@@ -9,25 +9,41 @@ import type {
 } from "../types/models";
 
 vi.mock("../api/tauri", async () => {
-  const actual = await vi.importActual<typeof import("../api/tauri")>("../api/tauri");
+  const actual = await vi.importActual<typeof import("../api/tauri")>(
+    "../api/tauri"
+  );
   return {
     ...actual,
     api: {
+      takePendingLaunchInputs: vi.fn(() => Promise.resolve([])),
       getEnvDiagnostics: vi.fn(),
       getSettings: vi.fn(),
       updateSettings: vi.fn(),
+      toggleAltSpeed: vi.fn(),
       precheckTorrentFile: vi.fn(),
       precheckTorrentBytes: vi.fn(),
       precheckMagnet: vi.fn(),
       startQuarantineDownload: vi.fn(),
       getSessionSnapshot: vi.fn(),
+      listSessions: vi.fn(),
+      selectSession: vi.fn(),
+      removeSession: vi.fn(),
+      addCategory: vi.fn(),
+      setSessionCategory: vi.fn(),
+      setSessionTags: vi.fn(),
+      moveQueuePosition: vi.fn(),
+      setSessionSpeedLimit: vi.fn(),
+      addTracker: vi.fn(),
+      removeTracker: vi.fn(),
       setDownloadPaused: vi.fn(),
       resolveThreatDecision: vi.fn(),
       emergencyAbortAndPurge: vi.fn(),
       runFileInSandbox: vi.fn(),
       releaseVerifiedFiles: vi.fn(),
       exportReport: vi.fn(),
+      createTorrent: vi.fn(),
       onSessionSnapshot: vi.fn(() => Promise.resolve(() => {})),
+      onSessionsSnapshot: vi.fn(() => Promise.resolve(() => {})),
     },
   };
 });
@@ -41,6 +57,15 @@ const mockSettings: AppSettings = {
   allowFileCloudUpload: false,
   virustotalApiKey: null,
   customYaraRules: "",
+  downloadLimitKbps: 0,
+  altDownloadLimitKbps: 512,
+  altSpeedEnabled: false,
+  enableDht: true,
+  enableLsd: true,
+  enableUpnp: false,
+  listenPort: 0,
+  maxPeersPerTorrent: 80,
+  proxyUrl: null,
 };
 
 const mockDiagnostics: EnvDiagnosticsReport = {
@@ -70,9 +95,18 @@ const mockDiagnostics: EnvDiagnosticsReport = {
 describe("SaveTorrent UI workflow", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    vi.mocked(api.takePendingLaunchInputs).mockResolvedValue([]);
     vi.mocked(api.getSettings).mockResolvedValue(mockSettings);
     vi.mocked(api.getEnvDiagnostics).mockResolvedValue(mockDiagnostics);
     vi.mocked(api.getSessionSnapshot).mockResolvedValue(null);
+    vi.mocked(api.listSessions).mockResolvedValue({
+      sessions: [],
+      activeSessionId: null,
+      globalDownloadBps: 0,
+      altSpeedEnabled: false,
+      effectiveLimitKbps: 0,
+      categories: ["Игры", "Фильмы", "Софт", "Документы"],
+    });
   });
 
   it("renders startup environment diagnostics with install hints", async () => {
@@ -89,6 +123,7 @@ describe("SaveTorrent UI workflow", () => {
       totalSizeBytes: 2048,
       pieceLength: 16384,
       trackersCount: 0,
+      trackers: [],
       isPrivate: false,
       trackerWarning:
         "В .torrent-файле отсутствует ключ трекера (announce) — поиск пиров возможен только через DHT.",
@@ -111,7 +146,9 @@ describe("SaveTorrent UI workflow", () => {
     render(<App />);
     const input = await screen.findByPlaceholderText(/magnet:\?xt=urn:btih:/i);
     fireEvent.change(input, {
-      target: { value: "magnet:?xt=urn:btih:ffffffffffffffffffffffffffffffffffffffff" },
+      target: {
+        value: "magnet:?xt=urn:btih:ffffffffffffffffffffffffffffffffffffffff",
+      },
     });
     fireEvent.click(screen.getByRole("button", { name: /Проверить Magnet/i }));
 
@@ -171,9 +208,21 @@ describe("SaveTorrent UI workflow", () => {
       ],
       releasedTo: null,
       errorMessage: null,
+      category: "Игры",
+      tags: [],
+      trackers: [],
+      peers: [],
+      speedHistory: [],
     };
 
-    vi.mocked(api.getSessionSnapshot).mockResolvedValue(pausedSnap);
+    vi.mocked(api.listSessions).mockResolvedValue({
+      sessions: [pausedSnap],
+      activeSessionId: "sess-1",
+      globalDownloadBps: 0,
+      altSpeedEnabled: false,
+      effectiveLimitKbps: 0,
+      categories: ["Игры", "Фильмы", "Софт", "Документы"],
+    });
     vi.mocked(api.resolveThreatDecision).mockResolvedValue({
       ...pausedSnap,
       phase: "awaitingRelease",
@@ -195,7 +244,8 @@ describe("SaveTorrent UI workflow", () => {
 
     await waitFor(() => {
       expect(api.resolveThreatDecision).toHaveBeenCalledWith(
-        "excludeFileAndContinue"
+        "excludeFileAndContinue",
+        "sess-1"
       );
     });
   });
@@ -245,9 +295,21 @@ describe("SaveTorrent UI workflow", () => {
       ],
       releasedTo: null,
       errorMessage: null,
+      category: "Софт",
+      tags: [],
+      trackers: [],
+      peers: [],
+      speedHistory: [],
     };
 
-    vi.mocked(api.getSessionSnapshot).mockResolvedValue(readySnap);
+    vi.mocked(api.listSessions).mockResolvedValue({
+      sessions: [readySnap],
+      activeSessionId: "sess-2",
+      globalDownloadBps: 0,
+      altSpeedEnabled: false,
+      effectiveLimitKbps: 0,
+      categories: ["Игры", "Фильмы", "Софт", "Документы"],
+    });
     vi.mocked(api.releaseVerifiedFiles).mockResolvedValue({
       targetDirectory: "/home/user/Downloads/Indie_Tool",
       releasedFiles: ["/home/user/Downloads/Indie_Tool/manual.pdf"],
@@ -257,8 +319,7 @@ describe("SaveTorrent UI workflow", () => {
 
     render(<App />);
 
-    // Navigate to Release tab and click release WITHOUT checking Yellow file -> passes []
-    const releaseTab = await screen.findByRole("button", {
+    const releaseTab = await screen.findByRole("tab", {
       name: /Выдача в «Загрузки»/i,
     });
     fireEvent.click(releaseTab);
@@ -269,7 +330,77 @@ describe("SaveTorrent UI workflow", () => {
     fireEvent.click(releaseBtn);
 
     await waitFor(() => {
-      expect(api.releaseVerifiedFiles).toHaveBeenCalledWith([]);
+      expect(api.releaseVerifiedFiles).toHaveBeenCalledWith([], "sess-2");
+    });
+  });
+
+  it("supports multi-torrent inspector tabs (Trackers & Peers) and alt-speed toggle", async () => {
+    const activeSnap: DownloadSessionSnapshot = {
+      sessionId: "sess-3",
+      torrentName: "ArchLinux_ISO",
+      infoHash: "e".repeat(40),
+      phase: "downloading",
+      downloadSpeedBps: 2_048_000,
+      downloadedBytes: 512_000,
+      totalSelectedBytes: 1_024_000,
+      activeFileId: 0,
+      threatPrompt: null,
+      files: [],
+      releasedTo: null,
+      errorMessage: null,
+      category: "Софт",
+      tags: ["iso"],
+      trackers: [
+        {
+          url: "udp://tracker.opentrackr.org:1337/announce",
+          tier: 0,
+          status: "Активен",
+          message: "Из метаданных раздачи",
+        },
+      ],
+      peers: [
+        {
+          address: "198.51.100.12:51413",
+          client: "qBittorrent 5.0",
+          state: "live",
+          connKind: "Tcp",
+          downloadedBytes: 512_000,
+        },
+      ],
+      peersConnected: 1,
+      peersTotal: 1,
+      speedHistory: [],
+    };
+
+    vi.mocked(api.listSessions).mockResolvedValue({
+      sessions: [activeSnap],
+      activeSessionId: "sess-3",
+      globalDownloadBps: 2_048_000,
+      altSpeedEnabled: false,
+      effectiveLimitKbps: 0,
+      categories: ["Игры", "Фильмы", "Софт", "Документы"],
+    });
+    vi.mocked(api.toggleAltSpeed).mockResolvedValue({
+      ...mockSettings,
+      altSpeedEnabled: true,
+    });
+
+    render(<App />);
+
+    expect(await screen.findByText("ArchLinux_ISO")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Трекеры \(1\)/i }));
+    expect(
+      await screen.findByText(/tracker\.opentrackr\.org:1337/i)
+    ).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Пиры \(1\/1\)/i }));
+    expect(await screen.findByText("198.51.100.12:51413")).toBeInTheDocument();
+    expect(screen.getByText("qBittorrent 5.0")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("button", { name: /Лимит: ∞/i }));
+    await waitFor(() => {
+      expect(api.toggleAltSpeed).toHaveBeenCalledTimes(1);
     });
   });
 });

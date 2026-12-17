@@ -232,8 +232,9 @@ pub fn analyze_torrent_info<BufType: AsRef<[u8]>>(
     info: &TorrentMetaV1Info<BufType>,
     info_hash: String,
     precheck_token: String,
-    trackers_count: usize,
+    trackers: Vec<String>,
 ) -> PrecheckReport {
+    let trackers_count = trackers.len();
     let torrent_name = info
         .name
         .as_ref()
@@ -300,6 +301,7 @@ pub fn analyze_torrent_info<BufType: AsRef<[u8]>>(
         total_size_bytes,
         piece_length: u64::from(info.piece_length),
         trackers_count,
+        trackers,
         is_private: info.private,
         tracker_warning,
         files: entries,
@@ -310,15 +312,18 @@ pub fn analyze_torrent_bytes(torrent_bytes: &[u8], precheck_token: String) -> Re
     let parsed = torrent_from_bytes(torrent_bytes)
         .map_err(|e| anyhow::anyhow!("Ошибка разбора Bencode .torrent-файла: {e}"))?;
     let info_hash = parsed.info_hash.as_string();
-    let trackers_count = parsed
-        .iter_announce()
-        .filter(|u| !u.as_ref().is_empty())
-        .count();
+    let mut trackers: Vec<String> = Vec::new();
+    for u in parsed.iter_announce() {
+        let s = String::from_utf8_lossy(u.as_ref()).trim().to_string();
+        if !s.is_empty() && !trackers.contains(&s) {
+            trackers.push(s);
+        }
+    }
     Ok(analyze_torrent_info(
         &parsed.info.data,
         info_hash,
         precheck_token,
-        trackers_count,
+        trackers,
     ))
 }
 

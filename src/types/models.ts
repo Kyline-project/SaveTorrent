@@ -51,6 +51,7 @@ export interface PrecheckReport {
   totalSizeBytes: number;
   pieceLength: number;
   trackersCount: number;
+  trackers?: string[];
   isPrivate: boolean;
   trackerWarning: string | null;
   files: PrecheckFileEntry[];
@@ -210,6 +211,26 @@ export interface PipelineFileStatus {
   effectiveStatus: SecurityStatus;
 }
 
+export interface TrackerEntry {
+  url: string;
+  tier: number;
+  status: string;
+  message: string;
+}
+
+export interface PeerEntry {
+  address: string;
+  client: string;
+  state: string;
+  connKind: string;
+  downloadedBytes: number;
+}
+
+export interface SpeedSample {
+  timestampMs: number;
+  downloadBps: number;
+}
+
 export interface DownloadSessionSnapshot {
   sessionId: string;
   torrentName: string;
@@ -223,6 +244,43 @@ export interface DownloadSessionSnapshot {
   files: PipelineFileStatus[];
   releasedTo: string | null;
   errorMessage: string | null;
+  category?: string;
+  tags?: string[];
+  addedAt?: string;
+  etaSeconds?: number | null;
+  queuePosition?: number;
+  downloadLimitKbps?: number;
+  peersConnected?: number;
+  peersTotal?: number;
+  trackers?: TrackerEntry[];
+  peers?: PeerEntry[];
+  speedHistory?: SpeedSample[];
+  pieceLength?: number;
+  isPrivate?: boolean;
+}
+
+export interface MultiSessionSnapshot {
+  sessions: DownloadSessionSnapshot[];
+  activeSessionId: string | null;
+  globalDownloadBps: number;
+  altSpeedEnabled: boolean;
+  effectiveLimitKbps: number;
+  categories: string[];
+}
+
+export interface CreateTorrentRequest {
+  sourcePath: string;
+  outputPath: string;
+  name: string | null;
+  trackers: string[];
+  pieceLengthKb: number | null;
+}
+
+export interface CreateTorrentResultInfo {
+  outputPath: string;
+  infoHash: string;
+  totalSizeBytes: number;
+  filesCount: number;
 }
 
 export interface ReleaseResult {
@@ -243,4 +301,13 @@ export interface AppSettings {
   allowFileCloudUpload: boolean;
   virustotalApiKey: string | null;
   customYaraRules: string;
+  downloadLimitKbps?: number;
+  altDownloadLimitKbps?: number;
+  altSpeedEnabled?: boolean;
+  enableDht?: boolean;
+  enableLsd?: boolean;
+  enableUpnp?: boolean;
+  listenPort?: number;
+  maxPeersPerTorrent?: number;
+  proxyUrl?: string | null;
 }

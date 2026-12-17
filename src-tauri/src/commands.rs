@@ -1,15 +1,16 @@
 use crate::analyzer::yara::YaraEngine;
 use crate::config::ConfigStore;
 use crate::models::{
-    AppSettings, DownloadSessionSnapshot, EnvDiagnosticsReport, PrecheckReport, ReleaseResult,
-    ReportExportFormat, SandboxReport, ThreatDecisionAction,
+    AppSettings, CreateTorrentRequest, CreateTorrentResultInfo, DownloadSessionSnapshot,
+    EnvDiagnosticsReport, MultiSessionSnapshot, PrecheckReport, ReleaseResult, ReportExportFormat,
+    SandboxReport, ThreatDecisionAction,
 };
 use crate::os_adapter::probe_environment;
 use crate::quarantine::LinuxQuarantineBackend;
 use crate::report::export::render_report;
 use crate::report::release_verified_session;
 use crate::sandbox::default_sandbox_backend;
-use crate::torrent::TorrentPipelineManager;
+use crate::torrent::{TorrentPipelineManager, create_torrent_file};
 use parking_lot::RwLock;
 use std::fs;
 use std::path::PathBuf;
@@ -17,11 +18,13 @@ use std::sync::Arc;
 use tauri::{AppHandle, Emitter, State};
 
 pub const SNAPSHOT_EVENT: &str = "pipeline://snapshot";
+pub const SESSIONS_EVENT: &str = "pipeline://sessions";
 
 pub struct AppState {
     pub config_store: ConfigStore,
     pub settings: RwLock<AppSettings>,
     pub pipeline: Arc<TorrentPipelineManager>,
+    pub pending_launch_inputs: RwLock<Vec<String>>,
 }
 
 impl AppState {
@@ -34,11 +37,33 @@ impl AppState {
         let sandbox = default_sandbox_backend();
         let pipeline = Arc::new(TorrentPipelineManager::new(quarantine, sandbox));
 
+        // Capture .torrent file paths or magnet:? URIs passed via OS launcher / file association
+        let launch_inputs: Vec<String> = std::env::args()
+            .skip(1)
+            .map(|a| a.trim().to_string())
+            .filter(|a| {
+                a.starts_with("magnet:?")
+                    || a.to_ascii_lowercase().ends_with(".torrent")
+            })
+            .collect();
+
         Self {
             config_store,
             settings: RwLock::new(initial_settings),
             pipeline,
+            pending_launch_inputs: RwLock::new(launch_inputs),
         }
+    }
+
+    pub fn emit_all(&self, app: &AppHandle, changed_snap: Option<&DownloadSessionSnapshot>) {
+        if let Some(snap) = changed_snap {
+            let _ = app.emit(SNAPSHOT_EVENT, snap);
+        } else if let Some(snap) = self.pipeline.snapshot() {
+            let _ = app.emit(SNAPSHOT_EVENT, &snap);
+        }
+        let settings = self.settings.read().clone();
+        let multi = self.pipeline.multi_snapshot(&settings);
+        let _ = app.emit(SESSIONS_EVENT, &multi);
     }
 }
 
@@ -50,6 +75,12 @@ impl Default for AppState {
 
 fn err_str(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+#[tauri::command]
+pub fn take_pending_launch_inputs(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    let mut guard = state.pending_launch_inputs.write();
+    Ok(std::mem::take(&mut *guard))
 }
 
 #[tauri::command]
@@ -66,7 +97,8 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
 }
 
 #[tauri::command]
-pub fn update_settings(
+pub async fn update_settings(
+    app: AppHandle,
     new_settings: AppSettings,
     state: State<'_, AppState>,
 ) -> Result<AppSettings, String> {
@@ -75,7 +107,26 @@ pub fn update_settings(
     }
     let saved = state.config_store.save(&new_settings).map_err(err_str)?;
     *state.settings.write() = saved.clone();
+    state.pipeline.apply_speed_limits(&saved).await;
+    state.emit_all(&app, None);
     Ok(saved)
+}
+
+#[tauri::command]
+pub async fn toggle_alt_speed(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppSettings, String> {
+    let updated = {
+        let mut s = state.settings.read().clone();
+        s.alt_speed_enabled = !s.alt_speed_enabled;
+        let saved = state.config_store.save(&s).map_err(err_str)?;
+        *state.settings.write() = saved.clone();
+        saved
+    };
+    state.pipeline.apply_speed_limits(&updated).await;
+    state.emit_all(&app, None);
+    Ok(updated)
 }
 
 #[tauri::command]
@@ -118,18 +169,29 @@ pub async fn start_quarantine_download(
     app: AppHandle,
     precheck_token: String,
     selected_file_ids: Vec<usize>,
+    category: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<DownloadSessionSnapshot, String> {
     let settings = state.settings.read().clone();
     let emitter_app = app.clone();
+    let pipeline_arc = state.pipeline.clone();
+    let settings_for_cb = settings.clone();
     let snap = state
         .pipeline
-        .start_quarantine_download(&precheck_token, selected_file_ids, settings, move |updated| {
-            let _ = emitter_app.emit(SNAPSHOT_EVENT, &updated);
-        })
+        .start_quarantine_download(
+            &precheck_token,
+            selected_file_ids,
+            category,
+            settings,
+            move |updated| {
+                let _ = emitter_app.emit(SNAPSHOT_EVENT, &updated);
+                let multi = pipeline_arc.multi_snapshot(&settings_for_cb);
+                let _ = emitter_app.emit(SESSIONS_EVENT, &multi);
+            },
+        )
         .await
         .map_err(err_str)?;
-    let _ = app.emit(SNAPSHOT_EVENT, &snap);
+    state.emit_all(&app, Some(&snap));
     Ok(snap)
 }
 
@@ -141,17 +203,160 @@ pub fn get_session_snapshot(
 }
 
 #[tauri::command]
-pub async fn set_download_paused(
+pub fn list_sessions(state: State<'_, AppState>) -> Result<MultiSessionSnapshot, String> {
+    let settings = state.settings.read().clone();
+    Ok(state.pipeline.multi_snapshot(&settings))
+}
+
+#[tauri::command]
+pub fn select_session(
     app: AppHandle,
-    paused: bool,
+    session_id: String,
+    state: State<'_, AppState>,
+) -> Result<MultiSessionSnapshot, String> {
+    let settings = state.settings.read().clone();
+    let multi = state
+        .pipeline
+        .select_session(&session_id, &settings)
+        .map_err(err_str)?;
+    state.emit_all(&app, None);
+    Ok(multi)
+}
+
+#[tauri::command]
+pub async fn remove_session(
+    app: AppHandle,
+    session_id: String,
+    purge_quarantine: bool,
+    state: State<'_, AppState>,
+) -> Result<MultiSessionSnapshot, String> {
+    let settings = state.settings.read().clone();
+    let multi = state
+        .pipeline
+        .remove_session(&session_id, purge_quarantine, &settings)
+        .await
+        .map_err(err_str)?;
+    state.emit_all(&app, None);
+    Ok(multi)
+}
+
+#[tauri::command]
+pub fn add_category(
+    app: AppHandle,
+    category: String,
+    state: State<'_, AppState>,
+) -> Result<Vec<String>, String> {
+    let cats = state.pipeline.add_category(category).map_err(err_str)?;
+    state.emit_all(&app, None);
+    Ok(cats)
+}
+
+#[tauri::command]
+pub fn set_session_category(
+    app: AppHandle,
+    session_id: String,
+    category: String,
     state: State<'_, AppState>,
 ) -> Result<DownloadSessionSnapshot, String> {
     let snap = state
         .pipeline
-        .set_user_paused(paused)
+        .set_session_category(&session_id, category)
+        .map_err(err_str)?;
+    state.emit_all(&app, Some(&snap));
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn set_session_tags(
+    app: AppHandle,
+    session_id: String,
+    tags: Vec<String>,
+    state: State<'_, AppState>,
+) -> Result<DownloadSessionSnapshot, String> {
+    let snap = state
+        .pipeline
+        .set_session_tags(&session_id, tags)
+        .map_err(err_str)?;
+    state.emit_all(&app, Some(&snap));
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn move_queue_position(
+    app: AppHandle,
+    session_id: String,
+    direction: String,
+    state: State<'_, AppState>,
+) -> Result<MultiSessionSnapshot, String> {
+    let settings = state.settings.read().clone();
+    let multi = state
+        .pipeline
+        .move_queue_position(&session_id, &direction, &settings)
+        .map_err(err_str)?;
+    state.emit_all(&app, None);
+    Ok(multi)
+}
+
+#[tauri::command]
+pub async fn set_session_speed_limit(
+    app: AppHandle,
+    session_id: String,
+    limit_kbps: u64,
+    state: State<'_, AppState>,
+) -> Result<DownloadSessionSnapshot, String> {
+    let settings = state.settings.read().clone();
+    let snap = state
+        .pipeline
+        .set_session_speed_limit(&session_id, limit_kbps, &settings)
         .await
         .map_err(err_str)?;
-    let _ = app.emit(SNAPSHOT_EVENT, &snap);
+    state.emit_all(&app, Some(&snap));
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn add_tracker(
+    app: AppHandle,
+    session_id: String,
+    tracker_url: String,
+    state: State<'_, AppState>,
+) -> Result<DownloadSessionSnapshot, String> {
+    let snap = state
+        .pipeline
+        .add_tracker(&session_id, tracker_url)
+        .map_err(err_str)?;
+    state.emit_all(&app, Some(&snap));
+    Ok(snap)
+}
+
+#[tauri::command]
+pub fn remove_tracker(
+    app: AppHandle,
+    session_id: String,
+    tracker_url: String,
+    state: State<'_, AppState>,
+) -> Result<DownloadSessionSnapshot, String> {
+    let snap = state
+        .pipeline
+        .remove_tracker(&session_id, &tracker_url)
+        .map_err(err_str)?;
+    state.emit_all(&app, Some(&snap));
+    Ok(snap)
+}
+
+#[tauri::command]
+pub async fn set_download_paused(
+    app: AppHandle,
+    paused: bool,
+    session_id: Option<String>,
+    state: State<'_, AppState>,
+) -> Result<DownloadSessionSnapshot, String> {
+    let snap = state
+        .pipeline
+        .set_user_paused_for(session_id.as_deref(), paused)
+        .await
+        .map_err(err_str)?;
+    state.emit_all(&app, Some(&snap));
     Ok(snap)
 }
 
@@ -159,29 +364,31 @@ pub async fn set_download_paused(
 pub async fn resolve_threat_decision(
     app: AppHandle,
     action: ThreatDecisionAction,
+    session_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<DownloadSessionSnapshot, String> {
     let settings = state.settings.read().clone();
     let snap = state
         .pipeline
-        .resolve_threat_decision(action, &settings)
+        .resolve_threat_decision_for(session_id.as_deref(), action, &settings)
         .await
         .map_err(err_str)?;
-    let _ = app.emit(SNAPSHOT_EVENT, &snap);
+    state.emit_all(&app, Some(&snap));
     Ok(snap)
 }
 
 #[tauri::command]
 pub async fn emergency_abort_and_purge(
     app: AppHandle,
+    session_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<DownloadSessionSnapshot, String> {
     let snap = state
         .pipeline
-        .emergency_abort_and_purge()
+        .emergency_abort_and_purge_for(session_id.as_deref())
         .await
         .map_err(err_str)?;
-    let _ = app.emit(SNAPSHOT_EVENT, &snap);
+    state.emit_all(&app, Some(&snap));
     Ok(snap)
 }
 
@@ -189,17 +396,16 @@ pub async fn emergency_abort_and_purge(
 pub async fn run_file_in_sandbox(
     app: AppHandle,
     file_id: usize,
+    session_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<SandboxReport, String> {
     let settings = state.settings.read().clone();
     let report = state
         .pipeline
-        .run_sandbox_for_file(file_id, &settings)
+        .run_sandbox_for_file_in(session_id.as_deref(), file_id, &settings)
         .await
         .map_err(err_str)?;
-    if let Some(snap) = state.pipeline.snapshot() {
-        let _ = app.emit(SNAPSHOT_EVENT, &snap);
-    }
+    state.emit_all(&app, None);
     Ok(report)
 }
 
@@ -207,19 +413,23 @@ pub async fn run_file_in_sandbox(
 pub async fn release_verified_files(
     app: AppHandle,
     approved_yellow_file_ids: Vec<usize>,
+    session_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<ReleaseResult, String> {
-    state.pipeline.shutdown_active_runtime().await;
+    let target_arc = state
+        .pipeline
+        .get_session_arc(session_id.as_deref())
+        .ok_or_else(|| "Нет активной сессии для выпуска файлов".to_string())?;
+    let sid = target_arc.read().snapshot.session_id.clone();
+
+    state.pipeline.shutdown_runtime_for(&sid).await;
     let settings = state.settings.read().clone();
     let q_backend = state.pipeline.quarantine_backend().clone();
 
     let (result, updated_snap) = {
-        let mut guard = state.pipeline.state_machine().write();
-        let sm = guard
-            .as_mut()
-            .ok_or_else(|| "Нет активной сессии для выпуска файлов".to_string())?;
+        let mut sm = target_arc.write();
         let res = release_verified_session(
-            sm,
+            &mut sm,
             q_backend.as_ref(),
             &settings,
             &approved_yellow_file_ids,
@@ -227,8 +437,8 @@ pub async fn release_verified_files(
         .map_err(err_str)?;
         (res, sm.snapshot.clone())
     };
-
-    let _ = app.emit(SNAPSHOT_EVENT, &updated_snap);
+    state.pipeline.persist();
+    state.emit_all(&app, Some(&updated_snap));
     Ok(result)
 }
 
@@ -236,12 +446,14 @@ pub async fn release_verified_files(
 pub fn export_report(
     format: ReportExportFormat,
     destination_path: Option<String>,
+    session_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<String, String> {
-    let snap = state
+    let target_arc = state
         .pipeline
-        .snapshot()
+        .get_session_arc(session_id.as_deref())
         .ok_or_else(|| "Отчёт ещё не сформирован — нет активной раздачи".to_string())?;
+    let snap = target_arc.read().snapshot.clone();
     let rendered = render_report(&snap, format).map_err(err_str)?;
     if let Some(dest) = destination_path
         && !dest.trim().is_empty()
@@ -249,4 +461,11 @@ pub fn export_report(
         fs::write(&dest, rendered.as_bytes()).map_err(err_str)?;
     }
     Ok(rendered)
+}
+
+#[tauri::command]
+pub async fn create_torrent(
+    request: CreateTorrentRequest,
+) -> Result<CreateTorrentResultInfo, String> {
+    create_torrent_file(request).await.map_err(err_str)
 }

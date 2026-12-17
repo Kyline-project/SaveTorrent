@@ -278,6 +278,19 @@ mod tests {
             }],
             released_to: None,
             error_message: None,
+            category: String::new(),
+            tags: vec![],
+            added_at: String::new(),
+            eta_seconds: None,
+            queue_position: 0,
+            download_limit_kbps: 0,
+            peers_connected: 0,
+            peers_total: 0,
+            trackers: vec![],
+            peers: vec![],
+            speed_history: vec![],
+            piece_length: 16384,
+            is_private: false,
         };
 
         let json_out = render_report(&snap, ReportExportFormat::Json).unwrap();

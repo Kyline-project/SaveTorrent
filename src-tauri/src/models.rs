@@ -86,6 +86,8 @@ pub struct PrecheckReport {
     pub total_size_bytes: u64,
     pub piece_length: u64,
     pub trackers_count: usize,
+    #[serde(default)]
+    pub trackers: Vec<String>,
     pub is_private: bool,
     pub tracker_warning: Option<String>,
     pub files: Vec<PrecheckFileEntry>,
@@ -286,6 +288,32 @@ pub struct PipelineFileStatus {
     pub effective_status: SecurityStatus,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackerEntry {
+    pub url: String,
+    pub tier: usize,
+    pub status: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PeerEntry {
+    pub address: String,
+    pub client: String,
+    pub state: String,
+    pub conn_kind: String,
+    pub downloaded_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SpeedSample {
+    pub timestamp_ms: i64,
+    pub download_bps: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DownloadSessionSnapshot {
@@ -301,6 +329,62 @@ pub struct DownloadSessionSnapshot {
     pub files: Vec<PipelineFileStatus>,
     pub released_to: Option<String>,
     pub error_message: Option<String>,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub added_at: String,
+    #[serde(default)]
+    pub eta_seconds: Option<u64>,
+    #[serde(default)]
+    pub queue_position: usize,
+    #[serde(default)]
+    pub download_limit_kbps: u64,
+    #[serde(default)]
+    pub peers_connected: usize,
+    #[serde(default)]
+    pub peers_total: usize,
+    #[serde(default)]
+    pub trackers: Vec<TrackerEntry>,
+    #[serde(default)]
+    pub peers: Vec<PeerEntry>,
+    #[serde(default)]
+    pub speed_history: Vec<SpeedSample>,
+    #[serde(default)]
+    pub piece_length: u64,
+    #[serde(default)]
+    pub is_private: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MultiSessionSnapshot {
+    pub sessions: Vec<DownloadSessionSnapshot>,
+    pub active_session_id: Option<String>,
+    pub global_download_bps: u64,
+    pub alt_speed_enabled: bool,
+    pub effective_limit_kbps: u64,
+    pub categories: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTorrentRequest {
+    pub source_path: String,
+    pub output_path: String,
+    pub name: Option<String>,
+    pub trackers: Vec<String>,
+    pub piece_length_kb: Option<u32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateTorrentResultInfo {
+    pub output_path: String,
+    pub info_hash: String,
+    pub total_size_bytes: u64,
+    pub files_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -320,6 +404,18 @@ pub enum ReportExportFormat {
     Html,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_alt_limit_kbps() -> u64 {
+    512
+}
+
+fn default_max_peers() -> usize {
+    80
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -331,4 +427,22 @@ pub struct AppSettings {
     pub allow_file_cloud_upload: bool,
     pub virustotal_api_key: Option<String>,
     pub custom_yara_rules: String,
+    #[serde(default)]
+    pub download_limit_kbps: u64,
+    #[serde(default = "default_alt_limit_kbps")]
+    pub alt_download_limit_kbps: u64,
+    #[serde(default)]
+    pub alt_speed_enabled: bool,
+    #[serde(default = "default_true")]
+    pub enable_dht: bool,
+    #[serde(default = "default_true")]
+    pub enable_lsd: bool,
+    #[serde(default)]
+    pub enable_upnp: bool,
+    #[serde(default)]
+    pub listen_port: u16,
+    #[serde(default = "default_max_peers")]
+    pub max_peers_per_torrent: usize,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
 }

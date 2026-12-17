@@ -124,6 +124,7 @@ mod tests {
             total_size_bytes: 100,
             piece_length: 16384,
             trackers_count: 1,
+            trackers: vec!["udp://tracker.example:6969".to_string()],
             is_private: false,
             tracker_warning: None,
             files: vec![

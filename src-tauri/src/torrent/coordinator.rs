@@ -1,19 +1,24 @@
 use crate::analyzer::precheck::{analyze_torrent_bytes, analyze_torrent_file, analyze_torrent_info};
 use crate::analyzer::run_stage1_pipeline;
 use crate::models::{
-    AppSettings, DownloadSessionSnapshot, FileStageState, PipelineFileStatus, PrecheckReport,
-    SandboxReport, SecurityStatus, SessionPhase, Stage1Report, ThreatDecisionAction, ThreatPrompt,
+    AppSettings, DownloadSessionSnapshot, FileStageState, MultiSessionSnapshot, PeerEntry,
+    PipelineFileStatus, PrecheckReport, SandboxReport, SecurityStatus, SessionPhase, SpeedSample,
+    Stage1Report, ThreatDecisionAction, ThreatPrompt, TrackerEntry,
 };
 use crate::os_adapter::{QuarantineBackend, SandboxBackend};
 use crate::quarantine::storage::QuarantineStorageFactory;
+use crate::torrent::persistence::{PersistedState, SessionStore, default_categories};
 use anyhow::{Context, Result, bail};
+use librqbit::limits::LimitsConfig;
 use librqbit::storage::StorageFactoryExt;
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, DhtSessionConfig, ManagedTorrent, Session,
-    SessionOptions,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig,
+    ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
+use std::net::Ipv4Addr;
+use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,11 +36,135 @@ pub enum PrecheckPayload {
     },
 }
 
+pub fn effective_global_limit_kbps(settings: &AppSettings) -> u64 {
+    if settings.alt_speed_enabled {
+        settings.alt_download_limit_kbps
+    } else {
+        settings.download_limit_kbps
+    }
+}
+
+pub fn effective_download_limit_bps(
+    settings: &AppSettings,
+    per_torrent_limit_kbps: u64,
+) -> Option<NonZeroU32> {
+    let global = effective_global_limit_kbps(settings);
+    let chosen_kbps = match (global, per_torrent_limit_kbps) {
+        (0, 0) => 0,
+        (0, p) => p,
+        (g, 0) => g,
+        (g, p) => g.min(p),
+    };
+    if chosen_kbps == 0 {
+        return None;
+    }
+    let bps = chosen_kbps.saturating_mul(1024).min(u32::MAX as u64) as u32;
+    NonZeroU32::new(bps.max(1024))
+}
+
+fn parse_magnet_trackers(magnet: &str) -> Vec<String> {
+    let mut trackers = Vec::new();
+    let Some((_, query)) = magnet.split_once('?') else {
+        return trackers;
+    };
+    for pair in query.split('&') {
+        if let Some(raw_val) = pair.strip_prefix("tr=") {
+            let decoded = percent_decode_simple(raw_val);
+            if !decoded.is_empty() && !trackers.contains(&decoded) {
+                trackers.push(decoded);
+            }
+        }
+    }
+    trackers
+}
+
+fn percent_decode_simple(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(h), Some(l)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((h << 4) | l);
+            i += 3;
+            continue;
+        }
+        if bytes[i] == b'+' {
+            out.push(b' ');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).trim().to_string()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn build_session_options(
+    settings: &AppSettings,
+    storage_factory: Option<librqbit::storage::BoxStorageFactory>,
+    per_torrent_limit_kbps: u64,
+) -> SessionOptions {
+    let dht = if settings.enable_dht {
+        Some(DhtSessionConfig {
+            persistence: None,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+
+    let listen = if settings.listen_port > 0 || settings.enable_upnp {
+        Some(ListenerOptions {
+            mode: ListenerMode::TcpOnly,
+            listen_addr: (Ipv4Addr::UNSPECIFIED, settings.listen_port).into(),
+            enable_upnp_port_forwarding: settings.enable_upnp,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+
+    let connect = settings.proxy_url.as_ref().map(|url| ConnectionOptions {
+        proxy_url: Some(url.clone()),
+        enable_tcp: true,
+        peer_opts: None,
+    });
+
+    SessionOptions {
+        dht,
+        fastresume: false,
+        persistence: None,
+        listen,
+        connect,
+        default_storage_factory: storage_factory,
+        ratelimits: LimitsConfig {
+            download_bps: effective_download_limit_bps(settings, per_torrent_limit_kbps),
+            upload_bps: None,
+        },
+        peer_limit: Some(settings.max_peers_per_torrent),
+        disable_upload: true,
+        disable_local_service_discovery: !settings.enable_lsd,
+        ..Default::default()
+    }
+}
+
 pub struct QueueStateMachine {
     pub snapshot: DownloadSessionSnapshot,
     pub ordered_queue: Vec<usize>,
     pub raw_paths: HashMap<usize, String>,
     pub quarantine_session_dir: PathBuf,
+    last_speed_sample_ms: i64,
 }
 
 impl QueueStateMachine {
@@ -93,6 +222,18 @@ impl QueueStateMachine {
             SessionPhase::AwaitingRelease
         };
 
+        let trackers = precheck
+            .trackers
+            .iter()
+            .enumerate()
+            .map(|(idx, url)| TrackerEntry {
+                url: url.clone(),
+                tier: idx,
+                status: "Активен".to_string(),
+                message: "Из метаданных раздачи".to_string(),
+            })
+            .collect();
+
         Ok(Self {
             snapshot: DownloadSessionSnapshot {
                 session_id,
@@ -107,11 +248,49 @@ impl QueueStateMachine {
                 files,
                 released_to: None,
                 error_message: None,
+                category: String::new(),
+                tags: Vec::new(),
+                added_at: chrono::Utc::now().to_rfc3339(),
+                eta_seconds: None,
+                queue_position: 0,
+                download_limit_kbps: 0,
+                peers_connected: 0,
+                peers_total: 0,
+                trackers,
+                peers: Vec::new(),
+                speed_history: Vec::new(),
+                piece_length: precheck.piece_length,
+                is_private: precheck.is_private,
             },
             ordered_queue,
             raw_paths,
             quarantine_session_dir,
+            last_speed_sample_ms: 0,
         })
+    }
+
+    pub fn from_persisted(
+        snapshot: DownloadSessionSnapshot,
+        quarantine_session_dir: PathBuf,
+    ) -> Self {
+        let ordered_queue: Vec<usize> = snapshot
+            .files
+            .iter()
+            .filter(|f| f.selected)
+            .map(|f| f.file_id)
+            .collect();
+        let raw_paths: HashMap<usize, String> = snapshot
+            .files
+            .iter()
+            .map(|f| (f.file_id, f.display_name.clone()))
+            .collect();
+        Self {
+            snapshot,
+            ordered_queue,
+            raw_paths,
+            quarantine_session_dir,
+            last_speed_sample_ms: 0,
+        }
     }
 
     pub fn next_file_to_enable(&self) -> Option<usize> {
@@ -158,13 +337,44 @@ impl QueueStateMachine {
         self.snapshot.download_speed_bps = speed_bps;
         for f in &mut self.snapshot.files {
             if f.selected
-                && !matches!(f.state, FileStageState::DeletedInQuarantine | FileStageState::Excluded)
+                && !matches!(
+                    f.state,
+                    FileStageState::DeletedInQuarantine | FileStageState::Excluded
+                )
                 && let Some(&have) = per_file_bytes.get(f.file_id)
             {
                 f.downloaded_bytes = have.min(f.size_bytes);
             }
         }
         self.recompute_totals();
+        let remaining = self
+            .snapshot
+            .total_selected_bytes
+            .saturating_sub(self.snapshot.downloaded_bytes);
+        self.snapshot.eta_seconds = if speed_bps > 0 && remaining > 0 {
+            Some(remaining / speed_bps)
+        } else {
+            None
+        };
+
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        if now_ms - self.last_speed_sample_ms >= 900 {
+            self.last_speed_sample_ms = now_ms;
+            self.snapshot.speed_history.push(SpeedSample {
+                timestamp_ms: now_ms,
+                download_bps: speed_bps,
+            });
+            if self.snapshot.speed_history.len() > 60 {
+                let overflow = self.snapshot.speed_history.len() - 60;
+                self.snapshot.speed_history.drain(0..overflow);
+            }
+        }
+    }
+
+    pub fn update_peers(&mut self, peers: Vec<PeerEntry>, connected: usize, total: usize) {
+        self.snapshot.peers = peers;
+        self.snapshot.peers_connected = connected;
+        self.snapshot.peers_total = total;
     }
 
     fn recompute_totals(&mut self) {
@@ -220,6 +430,7 @@ impl QueueStateMachine {
         if let Some(prompt) = prompt_to_set {
             self.snapshot.phase = SessionPhase::PausedOnThreat;
             self.snapshot.download_speed_bps = 0;
+            self.snapshot.eta_seconds = None;
             self.snapshot.threat_prompt = Some(prompt);
             return;
         }
@@ -237,6 +448,7 @@ impl QueueStateMachine {
         } else {
             self.snapshot.active_file_id = None;
             self.snapshot.download_speed_bps = 0;
+            self.snapshot.eta_seconds = None;
             self.snapshot.phase = SessionPhase::AwaitingRelease;
         }
     }
@@ -256,6 +468,7 @@ impl QueueStateMachine {
                 self.snapshot.threat_prompt = None;
                 self.snapshot.active_file_id = None;
                 self.snapshot.download_speed_bps = 0;
+                self.snapshot.eta_seconds = None;
                 self.snapshot.phase = SessionPhase::Aborted;
                 for f in &mut self.snapshot.files {
                     if f.selected && f.state != FileStageState::Released {
@@ -288,10 +501,7 @@ impl QueueStateMachine {
                 self.advance_to_next_queued();
                 Ok(self.snapshot.active_file_id)
             }
-            ThreatDecisionAction::SendToSandbox => {
-                // Keep session paused while user inspects Stage 2 sandbox behavior
-                Ok(None)
-            }
+            ThreatDecisionAction::SendToSandbox => Ok(None),
         }
     }
 
@@ -325,8 +535,11 @@ pub struct TorrentPipelineManager {
     quarantine: Arc<dyn QuarantineBackend>,
     sandbox: Arc<dyn SandboxBackend>,
     precheck_cache: RwLock<HashMap<String, (PrecheckReport, PrecheckPayload)>>,
-    state_machine: Arc<RwLock<Option<QueueStateMachine>>>,
-    live_runtime: Arc<TokioMutex<Option<LiveRuntime>>>,
+    sessions: Arc<RwLock<HashMap<String, Arc<RwLock<QueueStateMachine>>>>>,
+    active_session_id: Arc<RwLock<Option<String>>>,
+    categories: Arc<RwLock<Vec<String>>>,
+    runtimes: Arc<TokioMutex<HashMap<String, LiveRuntime>>>,
+    store: SessionStore,
 }
 
 impl TorrentPipelineManager {
@@ -334,12 +547,48 @@ impl TorrentPipelineManager {
         quarantine: Arc<dyn QuarantineBackend>,
         sandbox: Arc<dyn SandboxBackend>,
     ) -> Self {
+        Self::with_store(quarantine, sandbox, SessionStore::new(SessionStore::default_path()))
+    }
+
+    pub fn with_store(
+        quarantine: Arc<dyn QuarantineBackend>,
+        sandbox: Arc<dyn SandboxBackend>,
+        store: SessionStore,
+    ) -> Self {
+        let persisted = store.load_or_default();
+        let mut sessions_map = HashMap::new();
+        for snap in persisted.sessions {
+            let sid = snap.session_id.clone();
+            let qdir = dirs::data_local_dir()
+                .unwrap_or_else(|| PathBuf::from("/tmp"))
+                .join("savetorrent")
+                .join("quarantine")
+                .join(&sid);
+            sessions_map.insert(
+                sid,
+                Arc::new(RwLock::new(QueueStateMachine::from_persisted(snap, qdir))),
+            );
+        }
+        let active_id = persisted
+            .active_session_id
+            .filter(|id| sessions_map.contains_key(id))
+            .or_else(|| sessions_map.keys().next().cloned());
+
+        let cats = if persisted.categories.is_empty() {
+            default_categories()
+        } else {
+            persisted.categories
+        };
+
         Self {
             quarantine,
             sandbox,
             precheck_cache: RwLock::new(HashMap::new()),
-            state_machine: Arc::new(RwLock::new(None)),
-            live_runtime: Arc::new(TokioMutex::new(None)),
+            sessions: Arc::new(RwLock::new(sessions_map)),
+            active_session_id: Arc::new(RwLock::new(active_id)),
+            categories: Arc::new(RwLock::new(cats)),
+            runtimes: Arc::new(TokioMutex::new(HashMap::new())),
+            store,
         }
     }
 
@@ -347,12 +596,295 @@ impl TorrentPipelineManager {
         &self.quarantine
     }
 
-    pub fn state_machine(&self) -> &Arc<RwLock<Option<QueueStateMachine>>> {
-        &self.state_machine
+    fn resolve_session_id(&self, session_id: Option<&str>) -> Option<String> {
+        if let Some(id) = session_id {
+            if self.sessions.read().contains_key(id) {
+                return Some(id.to_string());
+            }
+            return None;
+        }
+        self.active_session_id.read().clone()
+    }
+
+    pub fn get_session_arc(&self, session_id: Option<&str>) -> Option<Arc<RwLock<QueueStateMachine>>> {
+        let id = self.resolve_session_id(session_id)?;
+        self.sessions.read().get(&id).cloned()
+    }
+
+    pub fn persist(&self) {
+        let mut snaps: Vec<DownloadSessionSnapshot> = self
+            .sessions
+            .read()
+            .values()
+            .map(|arc| arc.read().snapshot.clone())
+            .collect();
+        snaps.sort_by_key(|s| s.queue_position);
+        let state = PersistedState {
+            sessions: snaps,
+            active_session_id: self.active_session_id.read().clone(),
+            categories: self.categories.read().clone(),
+        };
+        let _ = self.store.save(&state);
     }
 
     pub fn snapshot(&self) -> Option<DownloadSessionSnapshot> {
-        self.state_machine.read().as_ref().map(|sm| sm.snapshot.clone())
+        let arc = self.get_session_arc(None)?;
+        let snap = arc.read().snapshot.clone();
+        Some(snap)
+    }
+
+    pub fn multi_snapshot(&self, settings: &AppSettings) -> MultiSessionSnapshot {
+        let mut sessions: Vec<DownloadSessionSnapshot> = self
+            .sessions
+            .read()
+            .values()
+            .map(|arc| arc.read().snapshot.clone())
+            .collect();
+        sessions.sort_by(|a, b| {
+            a.queue_position
+                .cmp(&b.queue_position)
+                .then_with(|| a.added_at.cmp(&b.added_at))
+        });
+
+        let global_download_bps = sessions.iter().map(|s| s.download_speed_bps).sum();
+        let active_session_id = self.active_session_id.read().clone();
+        let categories = self.categories.read().clone();
+
+        MultiSessionSnapshot {
+            sessions,
+            active_session_id,
+            global_download_bps,
+            alt_speed_enabled: settings.alt_speed_enabled,
+            effective_limit_kbps: effective_global_limit_kbps(settings),
+            categories,
+        }
+    }
+
+    pub fn select_session(
+        &self,
+        session_id: &str,
+        settings: &AppSettings,
+    ) -> Result<MultiSessionSnapshot> {
+        if !self.sessions.read().contains_key(session_id) {
+            bail!("Раздача не найдена: {session_id}");
+        }
+        *self.active_session_id.write() = Some(session_id.to_string());
+        self.persist();
+        Ok(self.multi_snapshot(settings))
+    }
+
+    pub fn add_category(&self, category: String) -> Result<Vec<String>> {
+        let trimmed = category.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("Название категории не может быть пустым");
+        }
+        {
+            let mut cats = self.categories.write();
+            if !cats.iter().any(|c| c.eq_ignore_ascii_case(&trimmed)) {
+                cats.push(trimmed);
+            }
+        }
+        self.persist();
+        Ok(self.categories.read().clone())
+    }
+
+    pub fn set_session_category(
+        &self,
+        session_id: &str,
+        category: String,
+    ) -> Result<DownloadSessionSnapshot> {
+        let arc = self
+            .get_session_arc(Some(session_id))
+            .context("Раздача не найдена")?;
+        let trimmed = category.trim().to_string();
+        if !trimmed.is_empty() {
+            let mut cats = self.categories.write();
+            if !cats.iter().any(|c| c.eq_ignore_ascii_case(&trimmed)) {
+                cats.push(trimmed.clone());
+            }
+        }
+        let snap = {
+            let mut sm = arc.write();
+            sm.snapshot.category = trimmed;
+            sm.snapshot.clone()
+        };
+        self.persist();
+        Ok(snap)
+    }
+
+    pub fn set_session_tags(
+        &self,
+        session_id: &str,
+        tags: Vec<String>,
+    ) -> Result<DownloadSessionSnapshot> {
+        let arc = self
+            .get_session_arc(Some(session_id))
+            .context("Раздача не найдена")?;
+        let mut clean_tags = Vec::new();
+        for t in tags {
+            let trimmed = t.trim().to_string();
+            if !trimmed.is_empty() && !clean_tags.contains(&trimmed) {
+                clean_tags.push(trimmed);
+            }
+        }
+        let snap = {
+            let mut sm = arc.write();
+            sm.snapshot.tags = clean_tags;
+            sm.snapshot.clone()
+        };
+        self.persist();
+        Ok(snap)
+    }
+
+    pub fn move_queue_position(
+        &self,
+        session_id: &str,
+        direction: &str,
+        settings: &AppSettings,
+    ) -> Result<MultiSessionSnapshot> {
+        let mut ordered: Vec<(String, usize)> = self
+            .sessions
+            .read()
+            .iter()
+            .map(|(id, arc)| (id.clone(), arc.read().snapshot.queue_position))
+            .collect();
+        ordered.sort_by_key(|(_, pos)| *pos);
+
+        let Some(idx) = ordered.iter().position(|(id, _)| id == session_id) else {
+            bail!("Раздача не найдена");
+        };
+
+        let target_idx = match direction {
+            "up" => idx.saturating_sub(1),
+            "down" => (idx + 1).min(ordered.len().saturating_sub(1)),
+            "top" => 0,
+            "bottom" => ordered.len().saturating_sub(1),
+            _ => bail!("Неизвестное направление очереди: {direction}"),
+        };
+
+        if target_idx != idx {
+            let item = ordered.remove(idx);
+            ordered.insert(target_idx, item);
+            let sessions_guard = self.sessions.read();
+            for (new_pos, (id, _)) in ordered.iter().enumerate() {
+                if let Some(arc) = sessions_guard.get(id) {
+                    arc.write().snapshot.queue_position = new_pos;
+                }
+            }
+        }
+        self.persist();
+        Ok(self.multi_snapshot(settings))
+    }
+
+    pub async fn set_session_speed_limit(
+        &self,
+        session_id: &str,
+        limit_kbps: u64,
+        settings: &AppSettings,
+    ) -> Result<DownloadSessionSnapshot> {
+        let arc = self
+            .get_session_arc(Some(session_id))
+            .context("Раздача не найдена")?;
+        let snap = {
+            let mut sm = arc.write();
+            sm.snapshot.download_limit_kbps = limit_kbps;
+            sm.snapshot.clone()
+        };
+        let bps = effective_download_limit_bps(settings, limit_kbps);
+        if let Some(rt) = self.runtimes.lock().await.get(session_id) {
+            rt.session.ratelimits.set_download_bps(bps);
+        }
+        self.persist();
+        Ok(snap)
+    }
+
+    pub async fn apply_speed_limits(&self, settings: &AppSettings) {
+        let runtimes = self.runtimes.lock().await;
+        let sessions = self.sessions.read();
+        for (sid, rt) in runtimes.iter() {
+            let per_torrent = sessions
+                .get(sid)
+                .map(|a| a.read().snapshot.download_limit_kbps)
+                .unwrap_or(0);
+            let bps = effective_download_limit_bps(settings, per_torrent);
+            rt.session.ratelimits.set_download_bps(bps);
+        }
+    }
+
+    pub fn add_tracker(
+        &self,
+        session_id: &str,
+        tracker_url: String,
+    ) -> Result<DownloadSessionSnapshot> {
+        let trimmed = tracker_url.trim().to_string();
+        if trimmed.is_empty() {
+            bail!("URL трекера не может быть пустым");
+        }
+        if !trimmed.starts_with("http://")
+            && !trimmed.starts_with("https://")
+            && !trimmed.starts_with("udp://")
+        {
+            bail!("URL трекера должен начинаться с http://, https:// или udp://");
+        }
+        let arc = self
+            .get_session_arc(Some(session_id))
+            .context("Раздача не найдена")?;
+        let snap = {
+            let mut sm = arc.write();
+            if !sm.snapshot.trackers.iter().any(|t| t.url == trimmed) {
+                let tier = sm.snapshot.trackers.len();
+                sm.snapshot.trackers.push(TrackerEntry {
+                    url: trimmed,
+                    tier,
+                    status: "Добавлен".to_string(),
+                    message: "Добавлен пользователем".to_string(),
+                });
+            }
+            sm.snapshot.clone()
+        };
+        self.persist();
+        Ok(snap)
+    }
+
+    pub fn remove_tracker(
+        &self,
+        session_id: &str,
+        tracker_url: &str,
+    ) -> Result<DownloadSessionSnapshot> {
+        let arc = self
+            .get_session_arc(Some(session_id))
+            .context("Раздача не найдена")?;
+        let snap = {
+            let mut sm = arc.write();
+            sm.snapshot.trackers.retain(|t| t.url != tracker_url);
+            sm.snapshot.clone()
+        };
+        self.persist();
+        Ok(snap)
+    }
+
+    pub async fn remove_session(
+        &self,
+        session_id: &str,
+        purge_quarantine: bool,
+        settings: &AppSettings,
+    ) -> Result<MultiSessionSnapshot> {
+        self.shutdown_runtime_for(session_id).await;
+        let removed = self.sessions.write().remove(session_id);
+        if let Some(arc) = removed
+            && purge_quarantine
+        {
+            let dir = arc.read().quarantine_session_dir.clone();
+            let _ = self.quarantine.purge_session(&dir);
+        }
+        {
+            let mut active = self.active_session_id.write();
+            if active.as_deref() == Some(session_id) {
+                *active = self.sessions.read().keys().next().cloned();
+            }
+        }
+        self.persist();
+        Ok(self.multi_snapshot(settings))
     }
 
     pub fn precheck_torrent_file(&self, path: &Path) -> Result<PrecheckReport> {
@@ -374,7 +906,7 @@ impl TorrentPipelineManager {
     pub async fn precheck_magnet(
         &self,
         magnet: &str,
-        _settings: &AppSettings,
+        settings: &AppSettings,
     ) -> Result<PrecheckReport> {
         let trimmed = magnet.trim();
         if !trimmed.starts_with("magnet:?") {
@@ -384,15 +916,7 @@ impl TorrentPipelineManager {
         let meta_tmp = tempdir().context("failed to create isolated metadata temp dir")?;
         let sess = Session::new_with_opts(
             meta_tmp.path().to_path_buf(),
-            SessionOptions {
-                dht: Some(DhtSessionConfig {
-                    persistence: None,
-                    ..Default::default()
-                }),
-                fastresume: false,
-                persistence: None,
-                ..Default::default()
-            },
+            build_session_options(settings, None, 0),
         )
         .await
         .context("Не удалось инициализировать изолированную сессию метаданных BitTorrent")?;
@@ -420,12 +944,12 @@ impl TorrentPipelineManager {
 
         let token = Uuid::new_v4().to_string();
         let info_hash = list_only.info_hash.as_string();
-        let magnet_trackers_count = trimmed.matches("tr=").count();
+        let magnet_trackers = parse_magnet_trackers(trimmed);
         let report = analyze_torrent_info(
             list_only.info.info(),
             info_hash,
             token.clone(),
-            magnet_trackers_count,
+            magnet_trackers,
         );
         let torrent_bytes = Some(list_only.torrent_bytes.to_vec());
 
@@ -447,19 +971,13 @@ impl TorrentPipelineManager {
         &self,
         precheck_token: &str,
         selected_file_ids: Vec<usize>,
+        category: Option<String>,
         settings: AppSettings,
         on_update: F,
     ) -> Result<DownloadSessionSnapshot>
     where
         F: Fn(DownloadSessionSnapshot) + Send + Sync + 'static,
     {
-        self.shutdown_active_runtime().await;
-        if let Some(prev_sm) = self.state_machine.write().take() {
-            let _ = self
-                .quarantine
-                .purge_session(&prev_sm.quarantine_session_dir);
-        }
-
         let (precheck, payload) = self
             .precheck_cache
             .read()
@@ -472,15 +990,29 @@ impl TorrentPipelineManager {
             .quarantine
             .create_session(&settings.quarantine_dir, &session_id)?;
 
-        let sm = QueueStateMachine::from_precheck(
+        let mut sm = QueueStateMachine::from_precheck(
             session_id.clone(),
             &precheck,
             &selected_file_ids,
             session_dir.clone(),
         )?;
+        sm.snapshot.queue_position = self.sessions.read().len();
+        if let Some(cat) = category {
+            let trimmed = cat.trim().to_string();
+            if !trimmed.is_empty() {
+                sm.snapshot.category = trimmed;
+            }
+        }
+
         let initial_only_files = sm.active_only_files_set();
         let initial_snapshot = sm.snapshot.clone();
-        *self.state_machine.write() = Some(sm);
+        let sm_arc = Arc::new(RwLock::new(sm));
+
+        self.sessions
+            .write()
+            .insert(session_id.clone(), sm_arc.clone());
+        *self.active_session_id.write() = Some(session_id.clone());
+        self.persist();
 
         if initial_only_files.is_empty() {
             on_update(initial_snapshot.clone());
@@ -492,16 +1024,7 @@ impl TorrentPipelineManager {
 
         let rqbit_session = Session::new_with_opts(
             session_dir.clone(),
-            SessionOptions {
-                dht: Some(DhtSessionConfig {
-                    persistence: None,
-                    ..Default::default()
-                }),
-                fastresume: false,
-                persistence: None,
-                default_storage_factory: Some(storage_factory),
-                ..Default::default()
-            },
+            build_session_options(&settings, Some(storage_factory), 0),
         )
         .await
         .context("Не удалось создать карантинную сессию BitTorrent")?;
@@ -533,15 +1056,16 @@ impl TorrentPipelineManager {
 
         let cancel = CancellationToken::new();
         {
-            let mut guard = self.live_runtime.lock().await;
-            *guard = Some(LiveRuntime {
-                session: rqbit_session.clone(),
-                handle: handle.clone(),
-                cancel: cancel.clone(),
-            });
+            self.runtimes.lock().await.insert(
+                session_id.clone(),
+                LiveRuntime {
+                    session: rqbit_session.clone(),
+                    handle: handle.clone(),
+                    cancel: cancel.clone(),
+                },
+            );
         }
 
-        let sm_arc = self.state_machine.clone();
         let q_arc = self.quarantine.clone();
         let on_update = Arc::new(on_update);
 
@@ -558,9 +1082,33 @@ impl TorrentPipelineManager {
                             .map(|l| (l.download_speed.mbps * 1_000_000.0 / 8.0) as u64)
                             .unwrap_or(0);
 
+                        let (peers_list, peers_conn, peers_tot) = if let Some(live) = handle.live() {
+                            let snap = live.per_peer_stats_snapshot(Default::default());
+                            let mut list: Vec<PeerEntry> = snap
+                                .peers
+                                .into_iter()
+                                .map(|(addr, ps)| PeerEntry {
+                                    address: addr,
+                                    client: ps.client_name.unwrap_or_else(|| "—".to_string()),
+                                    state: ps.state.to_string(),
+                                    conn_kind: ps
+                                        .conn_kind
+                                        .map(|k| format!("{k:?}"))
+                                        .unwrap_or_else(|| "TCP".to_string()),
+                                    downloaded_bytes: ps.counters.fetched_bytes,
+                                })
+                                .collect();
+                            list.sort_by(|a, b| b.downloaded_bytes.cmp(&a.downloaded_bytes));
+                            let connected = list.iter().filter(|p| p.state == "live").count();
+                            let total = list.len();
+                            list.truncate(120);
+                            (list, connected, total)
+                        } else {
+                            (Vec::new(), 0, 0)
+                        };
+
                         let ready_to_scan = {
-                            let mut guard = sm_arc.write();
-                            let Some(sm) = guard.as_mut() else { break };
+                            let mut sm = sm_arc.write();
                             if matches!(
                                 sm.snapshot.phase,
                                 SessionPhase::Aborted | SessionPhase::Released | SessionPhase::Error
@@ -568,6 +1116,7 @@ impl TorrentPipelineManager {
                                 break;
                             }
                             sm.update_progress(&stats.file_progress, speed_bps);
+                            sm.update_peers(peers_list, peers_conn, peers_tot);
 
                             let mut finished_file = None;
                             if sm.snapshot.phase == SessionPhase::Downloading
@@ -598,8 +1147,7 @@ impl TorrentPipelineManager {
                             match run_stage1_pipeline(&blob_path, &raw_name, &settings).await {
                                 Ok(stage1_report) => {
                                     let verdict_outcome = {
-                                        let mut guard = sm_arc.write();
-                                        let Some(sm) = guard.as_mut() else { break };
+                                        let mut sm = sm_arc.write();
                                         if matches!(
                                             sm.snapshot.phase,
                                             SessionPhase::Aborted
@@ -644,14 +1192,12 @@ impl TorrentPipelineManager {
                                 }
                                 Err(err) => {
                                     {
-                                        let mut guard = sm_arc.write();
-                                        if let Some(sm) = guard.as_mut() {
-                                            sm.snapshot.phase = SessionPhase::Error;
-                                            sm.snapshot.error_message = Some(format!(
-                                                "Ошибка конвейера проверки файла #{fid}: {err}"
-                                            ));
-                                            on_update(sm.snapshot.clone());
-                                        }
+                                        let mut sm = sm_arc.write();
+                                        sm.snapshot.phase = SessionPhase::Error;
+                                        sm.snapshot.error_message = Some(format!(
+                                            "Ошибка конвейера проверки файла #{fid}: {err}"
+                                        ));
+                                        on_update(sm.snapshot.clone());
                                     }
                                     let _ = rqbit_session.pause(&handle).await;
                                     break;
@@ -666,27 +1212,37 @@ impl TorrentPipelineManager {
         Ok(initial_snapshot)
     }
 
-    pub async fn resolve_threat_decision(
+    pub async fn resolve_threat_decision_for(
         &self,
+        session_id: Option<&str>,
         action: ThreatDecisionAction,
         settings: &AppSettings,
     ) -> Result<DownloadSessionSnapshot> {
+        let sid = self
+            .resolve_session_id(session_id)
+            .context("Активная сессия отсутствует")?;
+        let sm_arc = self
+            .get_session_arc(Some(&sid))
+            .context("Активная сессия отсутствует")?;
+
         if action == ThreatDecisionAction::SendToSandbox {
-            let target_id = self
-                .state_machine
+            let target_id = sm_arc
                 .read()
+                .snapshot
+                .threat_prompt
                 .as_ref()
-                .and_then(|sm| sm.snapshot.threat_prompt.as_ref().map(|p| p.file_id))
+                .map(|p| p.file_id)
                 .context("Нет активного файла с угрозой для отправки в песочницу")?;
-            let _ = self.run_sandbox_for_file(target_id, settings).await?;
-            return self
-                .snapshot()
-                .context("Сессия отсутствует после запуска песочницы");
+            let _ = self
+                .run_sandbox_for_file_in(Some(&sid), target_id, settings)
+                .await?;
+            let snap = sm_arc.read().snapshot.clone();
+            self.persist();
+            return Ok(snap);
         }
 
         let (phase, only_set, snap) = {
-            let mut guard = self.state_machine.write();
-            let sm = guard.as_mut().context("Активная сессия отсутствует")?;
+            let mut sm = sm_arc.write();
             let _ = sm.apply_threat_decision(action, self.quarantine.as_ref())?;
             (
                 sm.snapshot.phase,
@@ -697,10 +1253,10 @@ impl TorrentPipelineManager {
 
         match phase {
             SessionPhase::Aborted => {
-                self.shutdown_active_runtime().await;
+                self.shutdown_runtime_for(&sid).await;
             }
             SessionPhase::Downloading => {
-                if let Some(rt) = self.live_runtime.lock().await.as_ref() {
+                if let Some(rt) = self.runtimes.lock().await.get(&sid) {
                     let set: HashSet<usize> = only_set.into_iter().collect();
                     let _ = rt.session.update_only_files(&rt.handle, &set).await;
                     if rt.handle.is_paused() {
@@ -709,23 +1265,35 @@ impl TorrentPipelineManager {
                 }
             }
             SessionPhase::AwaitingRelease => {
-                if let Some(rt) = self.live_runtime.lock().await.as_ref() {
+                if let Some(rt) = self.runtimes.lock().await.get(&sid) {
                     let _ = rt.session.pause(&rt.handle).await;
                 }
             }
             _ => {}
         }
 
+        self.persist();
         Ok(snap)
     }
 
-    pub async fn set_user_paused(&self, paused: bool) -> Result<DownloadSessionSnapshot> {
+    pub async fn set_user_paused_for(
+        &self,
+        session_id: Option<&str>,
+        paused: bool,
+    ) -> Result<DownloadSessionSnapshot> {
+        let sid = self
+            .resolve_session_id(session_id)
+            .context("Нет активной сессии")?;
+        let sm_arc = self
+            .get_session_arc(Some(&sid))
+            .context("Нет активной сессии")?;
+
         let (should_call_engine, snap) = {
-            let mut guard = self.state_machine.write();
-            let sm = guard.as_mut().context("Нет активной сессии")?;
+            let mut sm = sm_arc.write();
             if paused && sm.snapshot.phase == SessionPhase::Downloading {
                 sm.snapshot.phase = SessionPhase::PausedByUser;
                 sm.snapshot.download_speed_bps = 0;
+                sm.snapshot.eta_seconds = None;
                 (Some(true), sm.snapshot.clone())
             } else if !paused && sm.snapshot.phase == SessionPhase::PausedByUser {
                 sm.snapshot.phase = SessionPhase::Downloading;
@@ -736,7 +1304,7 @@ impl TorrentPipelineManager {
         };
 
         if let Some(do_pause) = should_call_engine
-            && let Some(rt) = self.live_runtime.lock().await.as_ref()
+            && let Some(rt) = self.runtimes.lock().await.get(&sid)
         {
             if do_pause {
                 let _ = rt.session.pause(&rt.handle).await;
@@ -744,34 +1312,56 @@ impl TorrentPipelineManager {
                 let _ = rt.session.unpause(&rt.handle).await;
             }
         }
+        self.persist();
         Ok(snap)
     }
 
-    pub async fn emergency_abort_and_purge(&self) -> Result<DownloadSessionSnapshot> {
-        self.shutdown_active_runtime().await;
-        let mut guard = self.state_machine.write();
-        let sm = guard.as_mut().context("Нет активной сессии для очистки")?;
-        self.quarantine.purge_session(&sm.quarantine_session_dir)?;
-        sm.snapshot.phase = SessionPhase::Aborted;
-        sm.snapshot.threat_prompt = None;
-        sm.snapshot.active_file_id = None;
-        sm.snapshot.download_speed_bps = 0;
-        for f in &mut sm.snapshot.files {
-            if f.selected && f.state != FileStageState::Released {
-                f.state = FileStageState::DeletedInQuarantine;
+    pub async fn emergency_abort_and_purge_for(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<DownloadSessionSnapshot> {
+        let sid = self
+            .resolve_session_id(session_id)
+            .context("Нет активной сессии для очистки")?;
+        self.shutdown_runtime_for(&sid).await;
+        let sm_arc = self
+            .get_session_arc(Some(&sid))
+            .context("Нет активной сессии для очистки")?;
+
+        let snap = {
+            let mut sm = sm_arc.write();
+            self.quarantine.purge_session(&sm.quarantine_session_dir)?;
+            sm.snapshot.phase = SessionPhase::Aborted;
+            sm.snapshot.threat_prompt = None;
+            sm.snapshot.active_file_id = None;
+            sm.snapshot.download_speed_bps = 0;
+            sm.snapshot.eta_seconds = None;
+            for f in &mut sm.snapshot.files {
+                if f.selected && f.state != FileStageState::Released {
+                    f.state = FileStageState::DeletedInQuarantine;
+                }
             }
-        }
-        Ok(sm.snapshot.clone())
+            sm.snapshot.clone()
+        };
+        self.persist();
+        Ok(snap)
     }
 
-    pub async fn run_sandbox_for_file(
+    pub async fn run_sandbox_for_file_in(
         &self,
+        session_id: Option<&str>,
         file_id: usize,
         settings: &AppSettings,
     ) -> Result<SandboxReport> {
+        let sid = self
+            .resolve_session_id(session_id)
+            .context("Нет активной сессии карантина")?;
+        let sm_arc = self
+            .get_session_arc(Some(&sid))
+            .context("Нет активной сессии карантина")?;
+
         let (blob_path, raw_name) = {
-            let guard = self.state_machine.read();
-            let sm = guard.as_ref().context("Нет активной сессии карантина")?;
+            let sm = sm_arc.read();
             let file = sm
                 .snapshot
                 .files
@@ -803,20 +1393,43 @@ impl TorrentPipelineManager {
             tokio::task::spawn_blocking(move || sb.run_file(&blob_path, &raw_name, &cfg)).await??;
 
         {
-            let mut guard = self.state_machine.write();
-            if let Some(sm) = guard.as_mut() {
-                sm.attach_sandbox_report(file_id, report.clone());
-            }
+            let mut sm = sm_arc.write();
+            sm.attach_sandbox_report(file_id, report.clone());
         }
+        self.persist();
         Ok(report)
     }
 
-    pub async fn shutdown_active_runtime(&self) {
-        let prev = self.live_runtime.lock().await.take();
+    pub async fn shutdown_runtime_for(&self, session_id: &str) {
+        let prev = self.runtimes.lock().await.remove(session_id);
         if let Some(rt) = prev {
             rt.cancel.cancel();
             rt.session.stop().await;
         }
+    }
+
+    pub async fn shutdown_all_runtimes(&self) {
+        let drained: Vec<LiveRuntime> = {
+            let mut map = self.runtimes.lock().await;
+            map.drain().map(|(_, rt)| rt).collect()
+        };
+        for rt in drained {
+            rt.cancel.cancel();
+            rt.session.stop().await;
+        }
+    }
+
+    pub fn purge_all_quarantines(&self) {
+        let dirs: Vec<PathBuf> = self
+            .sessions
+            .read()
+            .values()
+            .map(|a| a.read().quarantine_session_dir.clone())
+            .collect();
+        for dir in dirs {
+            let _ = self.quarantine.purge_session(&dir);
+        }
+        self.persist();
     }
 }
 
@@ -908,6 +1521,7 @@ mod tests {
             total_size_bytes: 600,
             piece_length: 16384,
             trackers_count: 1,
+            trackers: vec!["udp://tracker.example:6969".to_string()],
             is_private: false,
             tracker_warning: None,
             files: vec![
@@ -978,6 +1592,7 @@ mod tests {
             total_size_bytes: 200,
             piece_length: 16384,
             trackers_count: 1,
+            trackers: vec!["udp://tracker.example:6969".to_string()],
             is_private: false,
             tracker_warning: None,
             files: vec![analyze_file_entry(0, "setup.exe", 200, false)],
@@ -1010,6 +1625,28 @@ mod tests {
             sm.snapshot.files[0].state,
             FileStageState::Threat,
             "Red sandbox report on a Yellow file must transition state from Suspicious to Threat"
+        );
+    }
+
+    #[test]
+    fn speed_limit_prefers_tighter_of_global_alt_and_per_torrent() {
+        let mut settings = crate::config::ConfigStore::default_settings();
+        settings.download_limit_kbps = 0;
+        settings.alt_download_limit_kbps = 256;
+        settings.alt_speed_enabled = false;
+        assert_eq!(effective_download_limit_bps(&settings, 0), None);
+        assert_eq!(
+            effective_download_limit_bps(&settings, 100).map(|n| n.get()),
+            Some(100 * 1024)
+        );
+        settings.alt_speed_enabled = true;
+        assert_eq!(
+            effective_download_limit_bps(&settings, 500).map(|n| n.get()),
+            Some(256 * 1024)
+        );
+        assert_eq!(
+            effective_download_limit_bps(&settings, 128).map(|n| n.get()),
+            Some(128 * 1024)
         );
     }
 }

@@ -157,6 +157,149 @@ export const SettingsView: React.FC<Props> = ({ settings, onSave }) => {
           </div>
 
           <div className="form-row">
+            <label className="form-label" htmlFor="dlLimit">
+              Лимиты скорости (КБ/с)
+            </label>
+            <div className="input-row">
+              <div style={{ flex: 1 }}>
+                <input
+                  id="dlLimit"
+                  type="number"
+                  min={0}
+                  className="text-input mono"
+                  style={{ width: "100%" }}
+                  value={form.downloadLimitKbps ?? 0}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      downloadLimitKbps: Math.max(0, Number(e.target.value) || 0),
+                    })
+                  }
+                />
+                <div className="form-help">Обычный лимит (0 = без ограничений)</div>
+              </div>
+              <div style={{ flex: 1 }}>
+                <input
+                  id="altDlLimit"
+                  type="number"
+                  min={16}
+                  className="text-input mono"
+                  style={{ width: "100%" }}
+                  value={form.altDownloadLimitKbps ?? 512}
+                  onChange={(e) =>
+                    setForm({
+                      ...form,
+                      altDownloadLimitKbps: Math.max(16, Number(e.target.value) || 512),
+                    })
+                  }
+                />
+                <div className="form-help">Альтернативный лимит (переключатель в статусбаре)</div>
+              </div>
+            </div>
+          </div>
+
+          <div className="form-row">
+            <span className="form-label">Сеть BitTorrent</span>
+            <div>
+              <div style={{ display: "flex", flexWrap: "wrap", gap: "16px", marginBottom: "8px" }}>
+                <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={form.enableDht ?? true}
+                    onChange={(e) =>
+                      setForm({ ...form, enableDht: e.target.checked })
+                    }
+                  />
+                  <span>DHT (поиск пиров без трекеров)</span>
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={form.enableLsd ?? true}
+                    onChange={(e) =>
+                      setForm({ ...form, enableLsd: e.target.checked })
+                    }
+                  />
+                  <span>LSD (локальные пиры)</span>
+                </label>
+                <label style={{ display: "flex", alignItems: "center", gap: "6px", cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={form.enableUpnp ?? false}
+                    onChange={(e) =>
+                      setForm({ ...form, enableUpnp: e.target.checked })
+                    }
+                  />
+                  <span>UPnP / проброс порта</span>
+                </label>
+              </div>
+              <div className="input-row">
+                <div style={{ flex: 1 }}>
+                  <input
+                    id="listenPort"
+                    type="number"
+                    min={0}
+                    max={65535}
+                    className="text-input mono"
+                    style={{ width: "100%" }}
+                    value={form.listenPort ?? 0}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        listenPort: Math.min(65535, Math.max(0, Number(e.target.value) || 0)),
+                      })
+                    }
+                  />
+                  <div className="form-help">Порт прослушивания (0 = авто)</div>
+                </div>
+                <div style={{ flex: 1 }}>
+                  <input
+                    id="maxPeers"
+                    type="number"
+                    min={5}
+                    max={500}
+                    className="text-input mono"
+                    style={{ width: "100%" }}
+                    value={form.maxPeersPerTorrent ?? 80}
+                    onChange={(e) =>
+                      setForm({
+                        ...form,
+                        maxPeersPerTorrent: Math.min(500, Math.max(5, Number(e.target.value) || 80)),
+                      })
+                    }
+                  />
+                  <div className="form-help">Макс. пиров на раздачу (5–500)</div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className="form-row">
+            <label className="form-label" htmlFor="proxyUrl">
+              Прокси (SOCKS5)
+            </label>
+            <div>
+              <input
+                id="proxyUrl"
+                type="text"
+                className="text-input mono"
+                style={{ width: "100%" }}
+                placeholder="socks5://127.0.0.1:9050 (оставьте пустым для прямого подключения)"
+                value={form.proxyUrl ?? ""}
+                onChange={(e) =>
+                  setForm({
+                    ...form,
+                    proxyUrl: e.target.value.trim() || null,
+                  })
+                }
+              />
+              <div className="form-help">
+                Все исходящие TCP-подключения к пирам пойдут через указанный SOCKS5-прокси. Режим отдачи (seeding) всегда отключён.
+              </div>
+            </div>
+          </div>
+
+          <div className="form-row">
             <span className="form-label">Онлайн-репутация хэшей</span>
             <div>
               <label style={{ display: "flex", alignItems: "center", gap: "8px", cursor: "pointer" }}>

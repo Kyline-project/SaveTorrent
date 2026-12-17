@@ -37,6 +37,15 @@ impl ConfigStore {
             allow_file_cloud_upload: false,
             virustotal_api_key: None,
             custom_yara_rules: String::new(),
+            download_limit_kbps: 0,
+            alt_download_limit_kbps: 512,
+            alt_speed_enabled: false,
+            enable_dht: true,
+            enable_lsd: true,
+            enable_upnp: false,
+            listen_port: 0,
+            max_peers_per_torrent: 80,
+            proxy_url: None,
         }
     }
 
@@ -56,6 +65,12 @@ impl ConfigStore {
             .virustotal_api_key
             .map(|k| k.trim().to_string())
             .filter(|k| !k.is_empty());
+        settings.alt_download_limit_kbps = settings.alt_download_limit_kbps.clamp(16, 1_000_000);
+        settings.max_peers_per_torrent = settings.max_peers_per_torrent.clamp(5, 500);
+        settings.proxy_url = settings
+            .proxy_url
+            .map(|p| p.trim().to_string())
+            .filter(|p| !p.is_empty());
         settings
     }
 

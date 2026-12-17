@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-echo "=== SaveTorrent beta 0.1.2 — Установка системных зависимостей ==="
+echo "=== SaveTorrent beta 0.1.3 — Установка системных зависимостей ==="
 
 if command -v pacman >/dev/null 2>&1; then
   echo "[Arch Linux / CachyOS] Установка пакетов через pacman..."
