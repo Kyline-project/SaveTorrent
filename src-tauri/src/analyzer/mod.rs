@@ -4,9 +4,11 @@ pub mod pe_elf;
 pub mod precheck;
 pub mod reputation;
 pub mod unpacker;
+pub mod windows_defender;
 pub mod yara;
 
 use crate::analyzer::clamav::ClamAvScanner;
+use crate::analyzer::windows_defender::WindowsDefenderScanner;
 use crate::analyzer::yara::YaraEngine;
 use crate::models::{AppSettings, MonitorLogLevel, PipelineStage, SecurityStatus, Stage1Report};
 use crate::monitor::MonitorLogBus;
@@ -15,6 +17,18 @@ use anyhow::Result;
 use chrono::Utc;
 use std::path::Path;
 use std::sync::Arc;
+
+pub fn default_av_scanner() -> Box<dyn AvScanner> {
+    #[cfg(windows)]
+    {
+        Box::new(WindowsDefenderScanner::new())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = WindowsDefenderScanner::new();
+        Box::new(ClamAvScanner::new())
+    }
+}
 
 pub async fn run_stage1_pipeline(
     file_path: &Path,
@@ -101,15 +115,15 @@ pub async fn run_stage1_pipeline_with_monitor(
                 );
             }
 
-            let clamav = ClamAvScanner::new().scan_file(&p_owned)?;
+            let clamav = default_av_scanner().scan_file(&p_owned)?;
             if let Some(mon) = mon_blocking.as_ref() {
                 mon.log_status(
                     PipelineStage::Stage1,
-                    "clamav",
+                    "antivirus",
                     clamav.status,
                     sid_blocking.as_deref(),
                     Some(&name_owned),
-                    format!("ClamAV: {}", clamav.summary),
+                    format!("{}: {}", clamav.engine, clamav.summary),
                 );
             }
 

@@ -33,14 +33,26 @@ impl MonitorLogBus {
             next_id: AtomicU64::new(1),
             logs: RwLock::new(VecDeque::with_capacity(256)),
             sandbox: RwLock::new(LiveSandboxState {
-                backend: "Linux bubblewrap (bwrap)".to_string(),
-                isolation_flags: vec![
-                    "--unshare-all".to_string(),
-                    "--unshare-net".to_string(),
-                    "--ro-bind /work".to_string(),
-                    "tmpfs /tmp,/var,/run".to_string(),
-                    "FD-9 telemetry".to_string(),
-                ],
+                backend: if cfg!(windows) {
+                    "Windows Isolated Profile Sandbox".to_string()
+                } else {
+                    "Linux bubblewrap (bwrap)".to_string()
+                },
+                isolation_flags: if cfg!(windows) {
+                    vec![
+                        "isolated USERPROFILE/APPDATA".to_string(),
+                        "disposable TEMP".to_string(),
+                        "taskkill /F /T tree-kill".to_string(),
+                    ]
+                } else {
+                    vec![
+                        "--unshare-all".to_string(),
+                        "--unshare-net".to_string(),
+                        "--ro-bind /work".to_string(),
+                        "tmpfs /tmp,/var,/run".to_string(),
+                        "FD-9 telemetry".to_string(),
+                    ]
+                },
                 ..Default::default()
             }),
             log_listener: RwLock::new(None),

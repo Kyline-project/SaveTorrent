@@ -910,7 +910,9 @@ export function App() {
             <ShieldIcon size={24} color="#3fb950" />
             <div>
               <div className="sidebar-brand-name">SaveTorrent</div>
-              <div className="sidebar-brand-ver">beta 0.1.3 · linux</div>
+              <div className="sidebar-brand-ver">
+                beta 0.1.3 · {diagnostics?.osName ?? "desktop"}
+              </div>
             </div>
           </div>
 
@@ -1093,7 +1095,7 @@ export function App() {
                   clamItem?.available ? "dot-green" : "dot-yellow"
                 }`}
               />
-              <span>ClamAV</span>
+              <span>{diagnostics?.osName === "windows" ? "Defender" : "ClamAV"}</span>
             </div>
             <div className="engine-row">
               <span
@@ -1101,7 +1103,7 @@ export function App() {
                   bwrapItem?.available ? "dot-green" : "dot-yellow"
                 }`}
               />
-              <span>bwrap</span>
+              <span>{diagnostics?.osName === "windows" ? "Sandbox" : "bwrap"}</span>
             </div>
             <div className="engine-row">
               <span
@@ -1109,7 +1111,7 @@ export function App() {
                   wineItem?.available ? "dot-green" : "dot-neutral"
                 }`}
               />
-              <span>Wine</span>
+              <span>{diagnostics?.osName === "windows" ? "WinPE" : "Wine"}</span>
             </div>
           </div>
         </aside>

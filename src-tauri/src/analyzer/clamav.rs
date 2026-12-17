@@ -1,6 +1,6 @@
 use crate::models::{AvCheckResult, DiagnosticStatus, EnvDiagnosticItem, SecurityStatus};
-use crate::os_adapter::AvScanner;
-use crate::os_adapter::linux::{detect_install_command, find_executable};
+use crate::os_adapter::{AvScanner, find_executable};
+use crate::os_adapter::linux::detect_install_command;
 use anyhow::Result;
 use std::path::Path;
 use std::process::Command;
@@ -176,6 +176,7 @@ mod tests {
         format!("{part_a}{part_b}").into_bytes()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn clamav_scanner_detects_eicar_test_file_and_passes_clean_file() {
         let tmp = tempdir().unwrap();

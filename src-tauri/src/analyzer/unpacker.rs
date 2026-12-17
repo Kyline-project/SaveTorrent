@@ -3,7 +3,7 @@ use crate::analyzer::pe_elf::analyze_binary_or_script_bytes;
 use crate::analyzer::precheck::analyze_file_entry;
 use crate::analyzer::yara::YaraEngine;
 use crate::models::{ArchiveUnpackResult, NestedFileFinding, SecurityStatus};
-use crate::os_adapter::linux::find_executable;
+use crate::os_adapter::find_executable;
 use anyhow::Result;
 use flate2::read::GzDecoder;
 use sevenz_rust2::{ArchiveReader, Password};

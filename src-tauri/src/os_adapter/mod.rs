@@ -1,4 +1,5 @@
 pub mod linux;
+pub mod windows;
 
 use crate::models::{AppSettings, AvCheckResult, EnvDiagnosticItem, EnvDiagnosticsReport, SandboxReport};
 use crate::monitor::MonitorLogBus;
@@ -7,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Cross-platform abstraction for isolated per-session quarantine storage.
-/// Linux uses 0700/0600 permissions + O_NOFOLLOW; Windows port will use Restricted DACLs + FILE_FLAG_OPEN_REPARSE_POINT.
+/// Linux uses 0700/0600 permissions + O_NOFOLLOW; Windows uses FILE_FLAG_OPEN_REPARSE_POINT + MOTW + restricted ACLs.
 pub trait QuarantineBackend: Send + Sync {
     fn create_session(&self, root_dir: &Path, session_id: &str) -> Result<PathBuf>;
     fn allocate_file_blob(&self, session_dir: &Path, file_id: usize, length: u64) -> Result<PathBuf>;
@@ -26,7 +27,7 @@ pub trait QuarantineBackend: Send + Sync {
 }
 
 /// Cross-platform abstraction for local signature antivirus engine.
-/// Linux: ClamAV (`clamdscan` / `clamscan`). Windows port: Defender (`MpCmdRun.exe`) / AMSI.
+/// Linux: ClamAV (`clamdscan` / `clamscan`). Windows: Microsoft Defender (`MpCmdRun.exe`) with ClamAV fallback.
 pub trait AvScanner: Send + Sync {
     fn engine_name(&self) -> &'static str;
     fn health_check(&self) -> EnvDiagnosticItem;
@@ -34,7 +35,7 @@ pub trait AvScanner: Send + Sync {
 }
 
 /// Cross-platform abstraction for Stage 2 dynamic behavioral sandbox.
-/// Linux: bubblewrap (`bwrap`) + optional Wine. Windows port: Windows Sandbox / AppContainer + Job Object.
+/// Linux: bubblewrap (`bwrap`) + optional Wine. Windows: Isolated Profile Sandbox + tree-kill timeout.
 pub trait SandboxBackend: Send + Sync {
     fn backend_name(&self) -> &'static str;
     fn is_available(&self) -> bool;
@@ -58,6 +59,24 @@ pub trait SandboxBackend: Send + Sync {
     }
 }
 
+pub fn find_executable(name: &str) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        windows::find_windows_executable(name)
+    }
+    #[cfg(not(windows))]
+    {
+        linux::find_executable(name)
+    }
+}
+
 pub fn probe_environment(settings: &AppSettings) -> EnvDiagnosticsReport {
-    linux::probe_linux_environment(settings)
+    #[cfg(windows)]
+    {
+        windows::probe_windows_environment(settings)
+    }
+    #[cfg(not(windows))]
+    {
+        linux::probe_linux_environment(settings)
+    }
 }

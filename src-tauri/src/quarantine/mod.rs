@@ -139,6 +139,14 @@ fn open_blob_no_follow(blob_path: &Path, write: bool, create: bool) -> Result<Fi
         opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
 
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_FLAG_OPEN_REPARSE_POINT prevents transparently following NTFS symlinks/junctions
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
     let file = opts
         .open(blob_path)
         .with_context(|| format!("failed to open quarantine blob {}", blob_path.display()))?;
@@ -149,11 +157,24 @@ fn open_blob_no_follow(blob_path: &Path, write: bool, create: bool) -> Result<Fi
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
 
+    #[cfg(windows)]
+    if create {
+        // Attach Mark-of-the-Web (ZoneId=3) ADS so Windows SmartScreen/Defender treats quarantined blobs as untrusted
+        let motw_path = format!("{}:Zone.Identifier", blob_path.display());
+        let _ = fs::write(motw_path, "[ZoneTransfer]\r\nZoneId=3\r\n");
+    }
+
     Ok(file)
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct LinuxQuarantineBackend;
+
+pub type PlatformQuarantineBackend = LinuxQuarantineBackend;
+
+pub fn default_quarantine_backend() -> std::sync::Arc<dyn QuarantineBackend> {
+    std::sync::Arc::new(PlatformQuarantineBackend::new())
+}
 
 impl LinuxQuarantineBackend {
     pub fn new() -> Self {
@@ -290,6 +311,13 @@ impl QuarantineBackend for LinuxQuarantineBackend {
             dst_opts
                 .mode(0o644)
                 .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            dst_opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
 
         let mut dst = dst_opts

@@ -7,7 +7,7 @@ use crate::models::{
 };
 use crate::monitor::MonitorLogBus;
 use crate::os_adapter::probe_environment;
-use crate::quarantine::LinuxQuarantineBackend;
+use crate::quarantine::default_quarantine_backend;
 use crate::report::export::render_report;
 use crate::report::release_verified_session;
 use crate::sandbox::default_sandbox_backend;
@@ -37,7 +37,7 @@ impl AppState {
         let initial_settings = config_store
             .load_or_default()
             .unwrap_or_else(|_| ConfigStore::default_settings());
-        let quarantine = Arc::new(LinuxQuarantineBackend::new());
+        let quarantine = default_quarantine_backend();
         let sandbox = default_sandbox_backend();
         let monitor = Arc::new(MonitorLogBus::new());
         monitor.log(

@@ -1,0 +1,131 @@
+name: Build Windows Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to attach Windows artifacts (optional, e.g. v0.1.3-beta)"
+        required: false
+        default: "v0.1.3-beta"
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x86_64 (MSVC + WebView2)
+    runs-on: windows-latest
+    env:
+      AWS_LC_SYS_NO_ASM: "1"
+      CARGO_TERM_COLOR: always
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+
+      - name: Install frontend dependencies & run UI tests
+        run: |
+          npm ci
+          npm test
+          npm run build
+
+      - name: Run Rust unit tests on Windows
+        working-directory: src-tauri
+        run: cargo test --lib
+
+      - name: Build Tauri Windows release (.exe, NSIS setup, MSI)
+        run: npx tauri build --bundles nsis,msi
+
+      - name: Package portable Windows beta-tester ZIP & checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = (Get-Content package.json | ConvertFrom-Json).version
+          $bundleName = "SaveTorrent-$ver-beta-windows-x86_64"
+          $outDir = "dist-windows"
+          $stage = Join-Path $outDir $bundleName
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "rules") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $stage "safe-test-samples") | Out-Null
+
+          Copy-Item "src-tauri\target\release\savetorrent.exe" (Join-Path $stage "savetorrent.exe")
+          Copy-Item "src-tauri\rules\*" (Join-Path $stage "rules") -Recurse
+          Copy-Item "packaging\BETA-TESTER-GUIDE-WINDOWS.md" (Join-Path $stage "BETA-TESTER-GUIDE-WINDOWS.md")
+          Copy-Item "README.md" (Join-Path $stage "README.md")
+          Copy-Item "LICENSE" (Join-Path $stage "LICENSE")
+
+          $demoBat = @"
+          @echo off
+          echo [SaveTorrent Demo] Запуск в изолированном профиле Windows...
+          echo [SaveTorrent Demo] USERPROFILE=%USERPROFILE%
+          echo Проверка записи в одноразовый профиль песочницы > "%USERPROFILE%\demo_sandbox_note.txt"
+          echo [SaveTorrent Demo] Готово! Реальный профиль пользователя не затронут.
+          "@
+          Set-Content -Path (Join-Path $stage "safe-test-samples\demo_sandbox_check.bat") -Value $demoBat -Encoding UTF8
+
+          $zipPath = Join-Path $outDir "$bundleName.zip"
+          Compress-Archive -Path $stage -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          # Collect NSIS and MSI installers alongside portable ZIP
+          Get-ChildItem "src-tauri\target\release\bundle\nsis\*.exe" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $outDir $_.Name)
+          }
+          Get-ChildItem "src-tauri\target\release\bundle\msi\*.msi" -ErrorAction SilentlyContinue | ForEach-Object {
+            Copy-Item $_.FullName (Join-Path $outDir $_.Name)
+          }
+
+          # Remove staging folder so artifact upload contains only deliverables
+          Remove-Item -Recurse -Force $stage
+
+          # Generate SHA256SUMS-windows.txt
+          $checksumLines = @()
+          Get-ChildItem $outDir -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -Path $_.FullName).Hash.ToLowerInvariant()
+            $checksumLines += "$hash  $($_.Name)"
+          }
+          Set-Content -Path (Join-Path $outDir "SHA256SUMS-windows.txt") -Value $checksumLines -Encoding UTF8
+
+          Get-ChildItem $outDir -File | Format-Table Name, Length -AutoSize
+
+      - name: Upload Windows build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: savetorrent-windows-x86_64
+          path: dist-windows/*
+          if-no-files-found: error
+
+      - name: Attach Windows builds to GitHub Release (if tag exists)
+        if: github.event_name == 'push' || inputs.release_tag != ''
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $tag = if ("${{ github.event_name }}" -eq "push") { "${{ github.ref_name }}" } else { "${{ inputs.release_tag }}" }
+          if (-not $tag) { exit 0 }
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            Get-ChildItem "dist-windows" -File | ForEach-Object {
+              gh release upload $tag $_.FullName --clobber
+            }
+          } else {
+            Write-Host "Release $tag not found yet; artifacts are available in workflow run."
+          }
