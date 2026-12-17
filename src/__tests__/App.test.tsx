@@ -15,6 +15,9 @@ vi.mock("../api/tauri", async () => {
   return {
     ...actual,
     api: {
+      getMonitorSnapshot: vi.fn(),
+      clearMonitorLogs: vi.fn(),
+      runLocalFileInSandbox: vi.fn(),
       takePendingLaunchInputs: vi.fn(() => Promise.resolve([])),
       getEnvDiagnostics: vi.fn(),
       getSettings: vi.fn(),
@@ -44,6 +47,8 @@ vi.mock("../api/tauri", async () => {
       createTorrent: vi.fn(),
       onSessionSnapshot: vi.fn(() => Promise.resolve(() => {})),
       onSessionsSnapshot: vi.fn(() => Promise.resolve(() => {})),
+      onMonitorLog: vi.fn(() => Promise.resolve(() => {})),
+      onMonitorSandbox: vi.fn(() => Promise.resolve(() => {})),
     },
   };
 });
@@ -99,6 +104,27 @@ describe("SaveTorrent UI workflow", () => {
     vi.mocked(api.getSettings).mockResolvedValue(mockSettings);
     vi.mocked(api.getEnvDiagnostics).mockResolvedValue(mockDiagnostics);
     vi.mocked(api.getSessionSnapshot).mockResolvedValue(null);
+    vi.mocked(api.getMonitorSnapshot).mockResolvedValue({
+      logs: [],
+      sandbox: {
+        running: false,
+        sessionId: null,
+        fileId: null,
+        fileName: null,
+        backend: "Linux bubblewrap (bwrap)",
+        runnerCommand: null,
+        isolationFlags: ["--unshare-all", "--unshare-net"],
+        startedAt: null,
+        durationMs: 0,
+        exitCode: null,
+        timedOut: false,
+        status: null,
+        spawnedProcesses: [],
+        fileChanges: [],
+        networkAttempts: [],
+        riskFlags: [],
+      },
+    });
     vi.mocked(api.listSessions).mockResolvedValue({
       sessions: [],
       activeSessionId: null,
@@ -402,5 +428,82 @@ describe("SaveTorrent UI workflow", () => {
     await waitFor(() => {
       expect(api.toggleAltSpeed).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it("opens Isolated Environment Monitor from top bar stage pills and filters stage logs", async () => {
+    vi.mocked(api.getMonitorSnapshot).mockResolvedValue({
+      logs: [
+        {
+          id: 1,
+          timestamp: "2026-12-17T06:00:00.000Z",
+          stage: "stage1",
+          substage: "clamav",
+          level: "ok",
+          sessionId: "s1",
+          fileName: "app.exe",
+          message: "ClamAV: угроз не обнаружено",
+        },
+        {
+          id: 2,
+          timestamp: "2026-12-17T06:00:01.000Z",
+          stage: "stage2",
+          substage: "bwrap:net",
+          level: "warn",
+          sessionId: "s1",
+          fileName: "app.exe",
+          message: "Заблокирована сеть (--unshare-net): connect(AF_INET)",
+        },
+      ],
+      sandbox: {
+        running: false,
+        sessionId: "s1",
+        fileId: 0,
+        fileName: "app.exe",
+        backend: "Linux bubblewrap (bwrap) + Wine",
+        runnerCommand: 'wine "/work/sample_app.exe"',
+        isolationFlags: ["--unshare-all", "--unshare-net", "--ro-bind /work"],
+        startedAt: "2026-12-17T06:00:00.000Z",
+        durationMs: 420,
+        exitCode: 0,
+        timedOut: false,
+        status: "yellow",
+        spawnedProcesses: ["wine /work/sample_app.exe"],
+        fileChanges: [
+          {
+            path: "~/.config/autostart/evil.desktop",
+            changeKind: "created",
+            persistenceSuspect: true,
+          },
+        ],
+        networkAttempts: ["connect(AF_INET) ENETUNREACH"],
+        riskFlags: ["Зафиксированы попытки сетевой активности"],
+      },
+    });
+
+    render(<App />);
+
+    // Click Stage 2 pill directly in the top bar
+    const stage2Pill = await screen.findByRole("button", {
+      name: /Этап 2 · Песочница bwrap/i,
+    });
+    fireEvent.click(stage2Pill);
+
+    expect(
+      await screen.findByText(/Монитор изолированной среды и этапов/i)
+    ).toBeInTheDocument();
+    expect(screen.getByText("wine /work/sample_app.exe")).toBeInTheDocument();
+    expect(
+      screen.getByText(/~\/\.config\/autostart\/evil\.desktop/i)
+    ).toBeInTheDocument();
+    expect(
+      screen.getAllByText(/Заблокирована сеть \(--unshare-net\)/i).length
+    ).toBeGreaterThanOrEqual(2);
+    // Filtered to stage2 -> stage1 ClamAV log should not be shown until switching to Stage 1
+    expect(screen.queryByText(/ClamAV: угроз не обнаружено/i)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole("tab", { name: /Этап 1: Карантин\/Скан/i }));
+    expect(
+      await screen.findByText(/ClamAV: угроз не обнаружено/i)
+    ).toBeInTheDocument();
   });
 });

@@ -1,8 +1,10 @@
 pub mod linux;
 
 use crate::models::{AppSettings, AvCheckResult, EnvDiagnosticItem, EnvDiagnosticsReport, SandboxReport};
+use crate::monitor::MonitorLogBus;
 use anyhow::Result;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Cross-platform abstraction for isolated per-session quarantine storage.
 /// Linux uses 0700/0600 permissions + O_NOFOLLOW; Windows port will use Restricted DACLs + FILE_FLAG_OPEN_REPARSE_POINT.
@@ -42,6 +44,18 @@ pub trait SandboxBackend: Send + Sync {
         original_file_name: &str,
         settings: &AppSettings,
     ) -> Result<SandboxReport>;
+
+    fn run_file_with_monitor(
+        &self,
+        file_path: &Path,
+        original_file_name: &str,
+        settings: &AppSettings,
+        _monitor: Option<Arc<MonitorLogBus>>,
+        _session_id: Option<String>,
+        _file_id: Option<usize>,
+    ) -> Result<SandboxReport> {
+        self.run_file(file_path, original_file_name, settings)
+    }
 }
 
 pub fn probe_environment(settings: &AppSettings) -> EnvDiagnosticsReport {

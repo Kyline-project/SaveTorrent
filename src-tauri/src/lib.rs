@@ -2,6 +2,7 @@ pub mod analyzer;
 pub mod commands;
 pub mod config;
 pub mod models;
+pub mod monitor;
 pub mod os_adapter;
 pub mod quarantine;
 pub mod report;
@@ -22,7 +23,15 @@ pub fn run() {
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::new())
+        .setup(|app| {
+            let state = app.state::<AppState>();
+            state.attach_monitor_emitter(app.handle().clone());
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
+            commands::get_monitor_snapshot,
+            commands::clear_monitor_logs,
+            commands::run_local_file_in_sandbox,
             commands::take_pending_launch_inputs,
             commands::get_env_diagnostics,
             commands::get_settings,

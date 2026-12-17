@@ -1,6 +1,8 @@
 use crate::models::{
-    AppSettings, SandboxChangeKind, SandboxFileChange, SandboxReport, SecurityStatus,
+    AppSettings, MonitorLogLevel, PipelineStage, SandboxChangeKind, SandboxFileChange,
+    SandboxReport, SecurityStatus,
 };
+use crate::monitor::MonitorLogBus;
 use crate::os_adapter::SandboxBackend;
 use crate::os_adapter::linux::find_executable;
 use anyhow::{Context, Result, bail};
@@ -10,6 +12,7 @@ use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 use tempfile::tempdir;
@@ -151,7 +154,14 @@ struct StreamTelemetry {
     net: Vec<String>,
 }
 
-fn spawn_stream_analyzer<R: Read + Send + 'static>(reader: R) -> thread::JoinHandle<StreamTelemetry> {
+fn spawn_stream_analyzer<R: Read + Send + 'static>(
+    reader: R,
+    stream_substage: &'static str,
+    emit_raw_lines: bool,
+    monitor: Option<Arc<MonitorLogBus>>,
+    session_id: Option<String>,
+    file_name: String,
+) -> thread::JoinHandle<StreamTelemetry> {
     thread::spawn(move || {
         let mut buf_reader = BufReader::new(reader);
         let mut line = String::new();
@@ -159,6 +169,7 @@ fn spawn_stream_analyzer<R: Read + Send + 'static>(reader: R) -> thread::JoinHan
         let mut truncated = false;
         let mut procs = Vec::new();
         let mut net = Vec::new();
+        let mut streamed_lines = 0usize;
 
         loop {
             line.clear();
@@ -173,6 +184,24 @@ fn spawn_stream_analyzer<R: Read + Send + 'static>(reader: R) -> thread::JoinHan
                     }
 
                     let trimmed = line.trim();
+                    if emit_raw_lines
+                        && !trimmed.is_empty()
+                        && streamed_lines < 120
+                        && let Some(mon) = monitor.as_ref()
+                    {
+                        streamed_lines += 1;
+                        let snippet: String = trimmed.chars().take(240).collect();
+                        mon.log(
+                            PipelineStage::Stage2,
+                            stream_substage,
+                            MonitorLogLevel::Stream,
+                            session_id.as_deref(),
+                            Some(&file_name),
+                            snippet,
+                        );
+                    }
+
+                    let mut detected_proc: Option<String> = None;
                     if let Some(p) = trimmed.strip_prefix("[PROC] ") {
                         let p = p.trim();
                         if !p.is_empty()
@@ -180,16 +209,32 @@ fn spawn_stream_analyzer<R: Read + Send + 'static>(reader: R) -> thread::JoinHan
                             && !p.starts_with("tr ")
                             && !p.starts_with("sleep ")
                         {
-                            procs.push(p.chars().take(160).collect());
+                            detected_proc = Some(p.chars().take(160).collect());
                         }
                     } else if trimmed.contains("execve(") {
-                        procs.push(trimmed.chars().take(160).collect());
+                        detected_proc = Some(trimmed.chars().take(160).collect());
                     } else if let Some(sh_cmd) = trimmed.strip_prefix("+ ") {
                         if procs.len() < 120 {
-                            procs.push(sh_cmd.chars().take(160).collect());
+                            detected_proc = Some(sh_cmd.chars().take(160).collect());
                         }
                     } else if trimmed.contains("trace:process:") && procs.len() < 120 {
-                        procs.push(trimmed.chars().take(160).collect());
+                        detected_proc = Some(trimmed.chars().take(160).collect());
+                    }
+
+                    if let Some(proc_str) = detected_proc {
+                        if let Some(mon) = monitor.as_ref()
+                            && mon.sandbox_record_process(&proc_str)
+                        {
+                            mon.log(
+                                PipelineStage::Stage2,
+                                "bwrap:proc",
+                                MonitorLogLevel::Info,
+                                session_id.as_deref(),
+                                Some(&file_name),
+                                format!("Запущен процесс: {proc_str}"),
+                            );
+                        }
+                        procs.push(proc_str);
                     }
 
                     let lower = trimmed.to_ascii_lowercase();
@@ -205,7 +250,20 @@ fn spawn_stream_analyzer<R: Read + Send + 'static>(reader: R) -> thread::JoinHan
                         && !trimmed.contains("/var/run/nscd")
                         && net.len() < 80
                     {
-                        net.push(trimmed.chars().take(180).collect());
+                        let net_str: String = trimmed.chars().take(180).collect();
+                        if let Some(mon) = monitor.as_ref()
+                            && mon.sandbox_record_network(&net_str)
+                        {
+                            mon.log(
+                                PipelineStage::Stage2,
+                                "bwrap:net",
+                                MonitorLogLevel::Warn,
+                                session_id.as_deref(),
+                                Some(&file_name),
+                                format!("Заблокирована сеть (--unshare-net): {net_str}"),
+                            );
+                        }
+                        net.push(net_str);
                     }
                 }
             }
@@ -253,6 +311,18 @@ impl SandboxBackend for LinuxBwrapSandbox {
         file_path: &Path,
         original_file_name: &str,
         settings: &AppSettings,
+    ) -> Result<SandboxReport> {
+        self.run_file_with_monitor(file_path, original_file_name, settings, None, None, None)
+    }
+
+    fn run_file_with_monitor(
+        &self,
+        file_path: &Path,
+        original_file_name: &str,
+        settings: &AppSettings,
+        monitor: Option<Arc<MonitorLogBus>>,
+        session_id: Option<String>,
+        file_id: Option<usize>,
     ) -> Result<SandboxReport> {
         let bwrap_bin = find_executable("bwrap").context(
             "Утилита bubblewrap (bwrap) не установлена — динамическая песочница недоступна.",
@@ -478,19 +548,98 @@ impl SandboxBackend for LinuxBwrapSandbox {
             });
         }
 
+        let backend_label = if needs_wine {
+            "Linux bubblewrap (bwrap) + Wine"
+        } else {
+            "Linux bubblewrap (bwrap)"
+        };
+
+        if let Some(mon) = monitor.as_ref() {
+            let mut flags = vec![
+                "--unshare-all".to_string(),
+                "--unshare-net".to_string(),
+                "--ro-bind /work".to_string(),
+                "tmpfs /tmp,/var,/run".to_string(),
+                format!("timeout={}s", settings.sandbox_timeout_secs),
+                if has_strace {
+                    "strace FD-9".to_string()
+                } else {
+                    "/proc FD-9".to_string()
+                },
+            ];
+            if !needs_wine {
+                flags.push(format!("vmem={}MB", settings.sandbox_memory_limit_mb.max(256)));
+            } else {
+                flags.push("Wine WINEDEBUG".to_string());
+            }
+            mon.sandbox_started(
+                session_id.as_deref(),
+                file_id,
+                original_file_name,
+                backend_label,
+                &target_invocation,
+                flags,
+            );
+            mon.log(
+                PipelineStage::Stage2,
+                "bwrap:init",
+                MonitorLogLevel::Info,
+                session_id.as_deref(),
+                Some(original_file_name),
+                format!(
+                    "Старт изолированной среды ({backend_label}): `{target_invocation}`, сеть отключена (--unshare-net), /work read-only, таймаут {}с",
+                    settings.sandbox_timeout_secs
+                ),
+            );
+        }
+
         let started = Instant::now();
         let spawn_res = cmd.spawn();
         #[cfg(unix)]
         unsafe {
             libc::close(tel_write_fd);
         }
-        let mut child = spawn_res.context("Не удалось запустить процесс bwrap")?;
+        let mut child = match spawn_res {
+            Ok(c) => c,
+            Err(e) => {
+                if let Some(mon) = monitor.as_ref() {
+                    mon.sandbox_failed(&format!("Не удалось запустить bwrap: {e}"));
+                }
+                return Err(e).context("Не удалось запустить процесс bwrap");
+            }
+        };
 
         // Drain stdout, stderr, and FD-9 telemetry pipes concurrently so >64KB output never deadlocks
-        let stdout_handle = child.stdout.take().map(spawn_stream_analyzer);
-        let stderr_handle = child.stderr.take().map(spawn_stream_analyzer);
+        let fname_owned = original_file_name.to_string();
+        let stdout_handle = child.stdout.take().map(|r| {
+            spawn_stream_analyzer(
+                r,
+                "bwrap:stdout",
+                true,
+                monitor.clone(),
+                session_id.clone(),
+                fname_owned.clone(),
+            )
+        });
+        let stderr_handle = child.stderr.take().map(|r| {
+            spawn_stream_analyzer(
+                r,
+                "bwrap:stderr",
+                true,
+                monitor.clone(),
+                session_id.clone(),
+                fname_owned.clone(),
+            )
+        });
         #[cfg(unix)]
-        let tel_handle = Some(spawn_stream_analyzer(tel_read_file));
+        let tel_handle = Some(spawn_stream_analyzer(
+            tel_read_file,
+            "bwrap:fd9",
+            false,
+            monitor.clone(),
+            session_id.clone(),
+            fname_owned,
+        ));
         #[cfg(not(unix))]
         let tel_handle: Option<thread::JoinHandle<StreamTelemetry>> = None;
 
@@ -587,13 +736,7 @@ impl SandboxBackend for LinuxBwrapSandbox {
             ));
         }
 
-        let backend_label = if needs_wine {
-            "Linux bubblewrap (bwrap) + Wine"
-        } else {
-            "Linux bubblewrap (bwrap)"
-        };
-
-        Ok(SandboxReport {
+        let report = SandboxReport {
             backend: backend_label.to_string(),
             executed_command: target_invocation,
             timed_out,
@@ -607,7 +750,47 @@ impl SandboxBackend for LinuxBwrapSandbox {
             risk_flags,
             status,
             executed_at: Utc::now().to_rfc3339(),
-        })
+        };
+
+        if let Some(mon) = monitor.as_ref() {
+            for fc in &report.file_changes {
+                mon.log(
+                    PipelineStage::Stage2,
+                    "bwrap:fs",
+                    if fc.persistence_suspect {
+                        MonitorLogLevel::Threat
+                    } else {
+                        MonitorLogLevel::Info
+                    },
+                    session_id.as_deref(),
+                    Some(original_file_name),
+                    if fc.persistence_suspect {
+                        format!("PERSISTENCE: файл создан в автозапуске/профиле: {}", fc.path)
+                    } else {
+                        format!("Изменение ФС в изолированном tmpfs: {}", fc.path)
+                    },
+                );
+            }
+            mon.sandbox_finished(&report);
+            let flags_summary = if report.risk_flags.is_empty() {
+                "аномалий не выявлено".to_string()
+            } else {
+                report.risk_flags.join("; ")
+            };
+            mon.log_status(
+                PipelineStage::Stage2,
+                "bwrap:verdict",
+                report.status,
+                session_id.as_deref(),
+                Some(original_file_name),
+                format!(
+                    "Песочница завершена за {} мс (exit={:?}, timeout={}): {}",
+                    report.duration_ms, report.exit_code, report.timed_out, flags_summary
+                ),
+            );
+        }
+
+        Ok(report)
     }
 }
 

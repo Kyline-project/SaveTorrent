@@ -6,6 +6,9 @@ import type {
   CreateTorrentResultInfo,
   DownloadSessionSnapshot,
   EnvDiagnosticsReport,
+  LiveSandboxState,
+  MonitorLogEntry,
+  MonitorSnapshot,
   MultiSessionSnapshot,
   PrecheckReport,
   ReleaseResult,
@@ -15,6 +18,13 @@ import type {
 } from "../types/models";
 
 export const api = {
+  getMonitorSnapshot: () => invoke<MonitorSnapshot>("get_monitor_snapshot"),
+
+  clearMonitorLogs: () => invoke<MonitorSnapshot>("clear_monitor_logs"),
+
+  runLocalFileInSandbox: (path: string) =>
+    invoke<SandboxReport>("run_local_file_in_sandbox", { path }),
+
   takePendingLaunchInputs: () =>
     invoke<string[]>("take_pending_launch_inputs"),
 
@@ -157,6 +167,20 @@ export const api = {
     handler: (multi: MultiSessionSnapshot) => void
   ): Promise<UnlistenFn> =>
     listen<MultiSessionSnapshot>("pipeline://sessions", (event) => {
+      handler(event.payload);
+    }),
+
+  onMonitorLog: (
+    handler: (entry: MonitorLogEntry) => void
+  ): Promise<UnlistenFn> =>
+    listen<MonitorLogEntry>("monitor://log", (event) => {
+      handler(event.payload);
+    }),
+
+  onMonitorSandbox: (
+    handler: (sandbox: LiveSandboxState) => void
+  ): Promise<UnlistenFn> =>
+    listen<LiveSandboxState>("monitor://sandbox", (event) => {
       handler(event.payload);
     }),
 };

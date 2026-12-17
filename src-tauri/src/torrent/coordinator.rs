@@ -1,10 +1,11 @@
 use crate::analyzer::precheck::{analyze_torrent_bytes, analyze_torrent_file, analyze_torrent_info};
-use crate::analyzer::run_stage1_pipeline;
+use crate::analyzer::run_stage1_pipeline_with_monitor;
 use crate::models::{
-    AppSettings, DownloadSessionSnapshot, FileStageState, MultiSessionSnapshot, PeerEntry,
-    PipelineFileStatus, PrecheckReport, SandboxReport, SecurityStatus, SessionPhase, SpeedSample,
-    Stage1Report, ThreatDecisionAction, ThreatPrompt, TrackerEntry,
+    AppSettings, DownloadSessionSnapshot, FileStageState, MonitorLogLevel, MultiSessionSnapshot,
+    PeerEntry, PipelineFileStatus, PipelineStage, PrecheckReport, SandboxReport, SecurityStatus,
+    SessionPhase, SpeedSample, Stage1Report, ThreatDecisionAction, ThreatPrompt, TrackerEntry,
 };
+use crate::monitor::MonitorLogBus;
 use crate::os_adapter::{QuarantineBackend, SandboxBackend};
 use crate::quarantine::storage::QuarantineStorageFactory;
 use crate::torrent::persistence::{PersistedState, SessionStore, default_categories};
@@ -534,6 +535,7 @@ struct LiveRuntime {
 pub struct TorrentPipelineManager {
     quarantine: Arc<dyn QuarantineBackend>,
     sandbox: Arc<dyn SandboxBackend>,
+    monitor: Arc<MonitorLogBus>,
     precheck_cache: RwLock<HashMap<String, (PrecheckReport, PrecheckPayload)>>,
     sessions: Arc<RwLock<HashMap<String, Arc<RwLock<QueueStateMachine>>>>>,
     active_session_id: Arc<RwLock<Option<String>>>,
@@ -546,13 +548,20 @@ impl TorrentPipelineManager {
     pub fn new(
         quarantine: Arc<dyn QuarantineBackend>,
         sandbox: Arc<dyn SandboxBackend>,
+        monitor: Arc<MonitorLogBus>,
     ) -> Self {
-        Self::with_store(quarantine, sandbox, SessionStore::new(SessionStore::default_path()))
+        Self::with_store(
+            quarantine,
+            sandbox,
+            monitor,
+            SessionStore::new(SessionStore::default_path()),
+        )
     }
 
     pub fn with_store(
         quarantine: Arc<dyn QuarantineBackend>,
         sandbox: Arc<dyn SandboxBackend>,
+        monitor: Arc<MonitorLogBus>,
         store: SessionStore,
     ) -> Self {
         let persisted = store.load_or_default();
@@ -583,6 +592,7 @@ impl TorrentPipelineManager {
         Self {
             quarantine,
             sandbox,
+            monitor,
             precheck_cache: RwLock::new(HashMap::new()),
             sessions: Arc::new(RwLock::new(sessions_map)),
             active_session_id: Arc::new(RwLock::new(active_id)),
@@ -594,6 +604,75 @@ impl TorrentPipelineManager {
 
     pub fn quarantine_backend(&self) -> &Arc<dyn QuarantineBackend> {
         &self.quarantine
+    }
+
+    pub fn monitor(&self) -> &Arc<MonitorLogBus> {
+        &self.monitor
+    }
+
+    fn log_precheck_report(&self, source_label: &str, report: &PrecheckReport) {
+        self.monitor.log(
+            PipelineStage::Stage0,
+            "bencode",
+            MonitorLogLevel::Info,
+            None,
+            Some(&report.torrent_name),
+            format!(
+                "Pre-check ({source_label}): разобрано {} файл(ов), размер {} Б, трекеров: {}, private={}",
+                report.files.len(),
+                report.total_size_bytes,
+                report.trackers_count,
+                report.is_private
+            ),
+        );
+        if let Some(ref warn) = report.tracker_warning {
+            self.monitor.log(
+                PipelineStage::Stage0,
+                "trackers",
+                MonitorLogLevel::Warn,
+                None,
+                Some(&report.torrent_name),
+                warn.clone(),
+            );
+        }
+        for f in &report.files {
+            for alert in &f.alerts {
+                self.monitor.log_status(
+                    PipelineStage::Stage0,
+                    "precheck:alert",
+                    alert.status,
+                    None,
+                    Some(&f.display_name),
+                    alert.message.clone(),
+                );
+            }
+        }
+        let red_cnt = report
+            .files
+            .iter()
+            .filter(|f| f.precheck_status == SecurityStatus::Red)
+            .count();
+        let yellow_cnt = report
+            .files
+            .iter()
+            .filter(|f| f.precheck_status == SecurityStatus::Yellow)
+            .count();
+        self.monitor.log_status(
+            PipelineStage::Stage0,
+            "precheck:done",
+            if red_cnt > 0 {
+                SecurityStatus::Red
+            } else if yellow_cnt > 0 {
+                SecurityStatus::Yellow
+            } else {
+                SecurityStatus::Green
+            },
+            None,
+            Some(&report.torrent_name),
+            format!(
+                "Этап 0 завершён: красных флагов={red_cnt}, предупреждений={yellow_cnt} — ожидание выбора файлов"
+            ),
+        );
     }
 
     fn resolve_session_id(&self, session_id: Option<&str>) -> Option<String> {
@@ -896,6 +975,7 @@ impl TorrentPipelineManager {
     pub fn precheck_torrent_bytes(&self, bytes: Vec<u8>) -> Result<PrecheckReport> {
         let token = Uuid::new_v4().to_string();
         let report = analyze_torrent_bytes(&bytes, token.clone())?;
+        self.log_precheck_report(".torrent", &report);
         self.precheck_cache
             .write()
             .insert(token, (report.clone(), PrecheckPayload::TorrentBytes(bytes)));
@@ -912,6 +992,15 @@ impl TorrentPipelineManager {
         if !trimmed.starts_with("magnet:?") {
             bail!("Ожидалась magnet-ссылка формата magnet:?xt=urn:btih:...");
         }
+
+        self.monitor.log(
+            PipelineStage::Stage0,
+            "magnet",
+            MonitorLogLevel::Info,
+            None,
+            None,
+            "Запрос метаданных по magnet-ссылке в изолированной list_only-сессии (без записи файлов)",
+        );
 
         let meta_tmp = tempdir().context("failed to create isolated metadata temp dir")?;
         let sess = Session::new_with_opts(
@@ -951,6 +1040,7 @@ impl TorrentPipelineManager {
             token.clone(),
             magnet_trackers,
         );
+        self.log_precheck_report("magnet", &report);
         let torrent_bytes = Some(list_only.torrent_bytes.to_vec());
 
         self.precheck_cache.write().insert(
@@ -989,6 +1079,19 @@ impl TorrentPipelineManager {
         let session_dir = self
             .quarantine
             .create_session(&settings.quarantine_dir, &session_id)?;
+
+        self.monitor.log(
+            PipelineStage::Stage1,
+            "quarantine",
+            MonitorLogLevel::Info,
+            Some(&session_id),
+            Some(&precheck.torrent_name),
+            format!(
+                "Создан изолированный карантин (0700/0600, без +x): {}, выбрано файлов: {}",
+                session_dir.display(),
+                selected_file_ids.len()
+            ),
+        );
 
         let mut sm = QueueStateMachine::from_precheck(
             session_id.clone(),
@@ -1067,6 +1170,8 @@ impl TorrentPipelineManager {
         }
 
         let q_arc = self.quarantine.clone();
+        let mon_arc = self.monitor.clone();
+        let sid_loop = session_id.clone();
         let on_update = Arc::new(on_update);
 
         tokio::spawn(async move {
@@ -1144,7 +1249,23 @@ impl TorrentPipelineManager {
                         };
 
                         if let Some((fid, blob_path, raw_name)) = ready_to_scan {
-                            match run_stage1_pipeline(&blob_path, &raw_name, &settings).await {
+                            mon_arc.log(
+                                PipelineStage::Stage1,
+                                "download:done",
+                                MonitorLogLevel::Info,
+                                Some(&sid_loop),
+                                Some(&raw_name),
+                                format!("Файл #{fid} полностью загружен в карантин, передан на проверку Этапа 1"),
+                            );
+                            match run_stage1_pipeline_with_monitor(
+                                &blob_path,
+                                &raw_name,
+                                &settings,
+                                Some(mon_arc.clone()),
+                                Some(sid_loop.clone()),
+                            )
+                            .await
+                            {
                                 Ok(stage1_report) => {
                                     let verdict_outcome = {
                                         let mut sm = sm_arc.write();
@@ -1175,9 +1296,29 @@ impl TorrentPipelineManager {
                                     };
 
                                     match phase {
-                                        SessionPhase::PausedOnThreat
-                                        | SessionPhase::AwaitingRelease
-                                        | SessionPhase::PausedByUser => {
+                                        SessionPhase::PausedOnThreat => {
+                                            mon_arc.log(
+                                                PipelineStage::Stage1,
+                                                "threat:pause",
+                                                MonitorLogLevel::Threat,
+                                                Some(&sid_loop),
+                                                Some(&raw_name),
+                                                "Обнаружена красная угроза — загрузка автоматически поставлена на паузу до решения пользователя",
+                                            );
+                                            let _ = rqbit_session.pause(&handle).await;
+                                        }
+                                        SessionPhase::AwaitingRelease => {
+                                            mon_arc.log(
+                                                PipelineStage::Stage1,
+                                                "stage1:complete",
+                                                MonitorLogLevel::Ok,
+                                                Some(&sid_loop),
+                                                None,
+                                                "Все выбранные файлы проверены в карантине — раздача готова к выдаче (Этап 3)",
+                                            );
+                                            let _ = rqbit_session.pause(&handle).await;
+                                        }
+                                        SessionPhase::PausedByUser => {
                                             let _ = rqbit_session.pause(&handle).await;
                                         }
                                         SessionPhase::Downloading => {
@@ -1191,6 +1332,14 @@ impl TorrentPipelineManager {
                                     }
                                 }
                                 Err(err) => {
+                                    mon_arc.log(
+                                        PipelineStage::Stage1,
+                                        "stage1:error",
+                                        MonitorLogLevel::Threat,
+                                        Some(&sid_loop),
+                                        Some(&raw_name),
+                                        format!("Ошибка конвейера проверки файла #{fid}: {err}"),
+                                    );
                                     {
                                         let mut sm = sm_arc.write();
                                         sm.snapshot.phase = SessionPhase::Error;
@@ -1243,7 +1392,20 @@ impl TorrentPipelineManager {
 
         let (phase, only_set, snap) = {
             let mut sm = sm_arc.write();
+            let prompt_name = sm.snapshot.threat_prompt.as_ref().map(|p| p.file_name.clone());
             let _ = sm.apply_threat_decision(action, self.quarantine.as_ref())?;
+            self.monitor.log(
+                PipelineStage::Stage1,
+                "threat:decision",
+                match action {
+                    ThreatDecisionAction::AbortAndPurge => MonitorLogLevel::Warn,
+                    ThreatDecisionAction::ExcludeFileAndContinue => MonitorLogLevel::Ok,
+                    ThreatDecisionAction::SendToSandbox => MonitorLogLevel::Info,
+                },
+                Some(&sid),
+                prompt_name.as_deref(),
+                format!("Решение по угрозе: {action:?} -> фаза {:?}", sm.snapshot.phase),
+            );
             (
                 sm.snapshot.phase,
                 sm.active_only_files_set(),
@@ -1343,6 +1505,14 @@ impl TorrentPipelineManager {
             }
             sm.snapshot.clone()
         };
+        self.monitor.log(
+            PipelineStage::Stage3,
+            "purge",
+            MonitorLogLevel::Warn,
+            Some(&sid),
+            Some(&snap.torrent_name),
+            "Экстренная остановка: все временные файлы в карантине уничтожены",
+        );
         self.persist();
         Ok(snap)
     }
@@ -1389,8 +1559,19 @@ impl TorrentPipelineManager {
 
         let sb = self.sandbox.clone();
         let cfg = settings.clone();
-        let report =
-            tokio::task::spawn_blocking(move || sb.run_file(&blob_path, &raw_name, &cfg)).await??;
+        let mon = self.monitor.clone();
+        let sid_owned = sid.clone();
+        let report = tokio::task::spawn_blocking(move || {
+            sb.run_file_with_monitor(
+                &blob_path,
+                &raw_name,
+                &cfg,
+                Some(mon),
+                Some(sid_owned),
+                Some(file_id),
+            )
+        })
+        .await??;
 
         {
             let mut sm = sm_arc.write();
@@ -1398,6 +1579,28 @@ impl TorrentPipelineManager {
         }
         self.persist();
         Ok(report)
+    }
+
+    pub async fn run_local_file_in_sandbox(
+        &self,
+        path: &Path,
+        settings: &AppSettings,
+    ) -> Result<SandboxReport> {
+        if !path.is_file() {
+            bail!("Файл не найден: {}", path.display());
+        }
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "sample.bin".to_string());
+        let p_owned = path.to_path_buf();
+        let sb = self.sandbox.clone();
+        let cfg = settings.clone();
+        let mon = self.monitor.clone();
+        tokio::task::spawn_blocking(move || {
+            sb.run_file_with_monitor(&p_owned, &file_name, &cfg, Some(mon), None, None)
+        })
+        .await?
     }
 
     pub async fn shutdown_runtime_for(&self, session_id: &str) {

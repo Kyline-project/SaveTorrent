@@ -368,6 +368,67 @@ pub struct MultiSessionSnapshot {
     pub categories: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum PipelineStage {
+    System,
+    Stage0,
+    Stage1,
+    Stage2,
+    Stage3,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MonitorLogLevel {
+    Info,
+    Ok,
+    Warn,
+    Threat,
+    Stream,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorLogEntry {
+    pub id: u64,
+    pub timestamp: String,
+    pub stage: PipelineStage,
+    pub substage: String,
+    pub level: MonitorLogLevel,
+    pub session_id: Option<String>,
+    pub file_name: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LiveSandboxState {
+    pub running: bool,
+    pub session_id: Option<String>,
+    pub file_id: Option<usize>,
+    pub file_name: Option<String>,
+    pub backend: String,
+    pub runner_command: Option<String>,
+    pub isolation_flags: Vec<String>,
+    pub started_at: Option<String>,
+    pub duration_ms: u64,
+    pub exit_code: Option<i32>,
+    pub timed_out: bool,
+    pub status: Option<SecurityStatus>,
+    pub spawned_processes: Vec<String>,
+    pub file_changes: Vec<SandboxFileChange>,
+    pub network_attempts: Vec<String>,
+    pub risk_flags: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MonitorSnapshot {
+    pub logs: Vec<MonitorLogEntry>,
+    pub sandbox: LiveSandboxState,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateTorrentRequest {

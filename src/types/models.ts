@@ -268,6 +268,45 @@ export interface MultiSessionSnapshot {
   categories: string[];
 }
 
+export type PipelineStage = "system" | "stage0" | "stage1" | "stage2" | "stage3";
+
+export type MonitorLogLevel = "info" | "ok" | "warn" | "threat" | "stream";
+
+export interface MonitorLogEntry {
+  id: number;
+  timestamp: string;
+  stage: PipelineStage;
+  substage: string;
+  level: MonitorLogLevel;
+  sessionId: string | null;
+  fileName: string | null;
+  message: string;
+}
+
+export interface LiveSandboxState {
+  running: boolean;
+  sessionId: string | null;
+  fileId: number | null;
+  fileName: string | null;
+  backend: string;
+  runnerCommand: string | null;
+  isolationFlags: string[];
+  startedAt: string | null;
+  durationMs: number;
+  exitCode: number | null;
+  timedOut: boolean;
+  status: SecurityStatus | null;
+  spawnedProcesses: string[];
+  fileChanges: SandboxFileChange[];
+  networkAttempts: string[];
+  riskFlags: string[];
+}
+
+export interface MonitorSnapshot {
+  logs: MonitorLogEntry[];
+  sandbox: LiveSandboxState;
+}
+
 export interface CreateTorrentRequest {
   sourcePath: string;
   outputPath: string;

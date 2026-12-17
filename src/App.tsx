@@ -5,7 +5,9 @@ import type {
   AppSettings,
   DownloadSessionSnapshot,
   EnvDiagnosticsReport,
+  MonitorSnapshot,
   MultiSessionSnapshot,
+  PipelineStage,
   PrecheckReport,
   ReleaseResult,
   ReportExportFormat,
@@ -13,6 +15,10 @@ import type {
   ThreatDecisionAction,
 } from "./types/models";
 import { EnvDiagnosticsPanel } from "./components/EnvDiagnosticsPanel";
+import {
+  EnvironmentMonitor,
+  type StageFilter,
+} from "./components/EnvironmentMonitor";
 import { PrecheckPanel } from "./components/PrecheckPanel";
 import { SettingsView } from "./components/SettingsView";
 import {
@@ -26,7 +32,7 @@ import {
   TerminalIcon,
 } from "./components/Icons";
 
-type WorkspaceView = "transfers" | "environment" | "settings";
+type WorkspaceView = "transfers" | "monitor" | "environment" | "settings";
 type StatusFilter =
   | "all"
   | "downloading"
@@ -127,6 +133,35 @@ export function App() {
   const [newCategoryName, setNewCategoryName] = useState("");
   const [addingCategory, setAddingCategory] = useState(false);
   const [dragActive, setDragActive] = useState(false);
+  const [monitorStageFilter, setMonitorStageFilter] =
+    useState<StageFilter>("all");
+  const [monitor, setMonitor] = useState<MonitorSnapshot>({
+    logs: [],
+    sandbox: {
+      running: false,
+      sessionId: null,
+      fileId: null,
+      fileName: null,
+      backend: "Linux bubblewrap (bwrap)",
+      runnerCommand: null,
+      isolationFlags: [
+        "--unshare-all",
+        "--unshare-net",
+        "--ro-bind /work",
+        "tmpfs /tmp,/var,/run",
+        "FD-9 telemetry",
+      ],
+      startedAt: null,
+      durationMs: 0,
+      exitCode: null,
+      timedOut: false,
+      status: null,
+      spawnedProcesses: [],
+      fileChanges: [],
+      networkAttempts: [],
+      riskFlags: [],
+    },
+  });
 
   const selectedSession: DownloadSessionSnapshot | null = useMemo(() => {
     if (multi.sessions.length === 0) return null;
@@ -217,6 +252,8 @@ export function App() {
   useEffect(() => {
     let unlistenSingle: (() => void) | null = null;
     let unlistenMulti: (() => void) | null = null;
+    let unlistenMonLog: (() => void) | null = null;
+    let unlistenMonSbx: (() => void) | null = null;
 
     (async () => {
       try {
@@ -227,6 +264,15 @@ export function App() {
       }
       await refreshDiagnostics();
       await refreshSessions();
+
+      try {
+        if (typeof api.getMonitorSnapshot === "function") {
+          const mon = await api.getMonitorSnapshot();
+          if (mon) setMonitor(mon);
+        }
+      } catch {
+        // ignore in mock env
+      }
 
       // Handle .torrent / magnet:? passed via OS launcher / file association
       try {
@@ -288,11 +334,40 @@ export function App() {
       } catch {
         // Running in jsdom / browser preview
       }
+
+      try {
+        if (typeof api.onMonitorLog === "function") {
+          unlistenMonLog = await api.onMonitorLog((entry) => {
+            setMonitor((prev) => {
+              if (prev.logs.some((l) => l.id === entry.id)) return prev;
+              const nextLogs = [...prev.logs, entry];
+              if (nextLogs.length > 1500) {
+                nextLogs.splice(0, nextLogs.length - 1500);
+              }
+              return { ...prev, logs: nextLogs };
+            });
+          });
+        }
+      } catch {
+        // Running in jsdom / browser preview
+      }
+
+      try {
+        if (typeof api.onMonitorSandbox === "function") {
+          unlistenMonSbx = await api.onMonitorSandbox((sbx) => {
+            setMonitor((prev) => ({ ...prev, sandbox: sbx }));
+          });
+        }
+      } catch {
+        // Running in jsdom / browser preview
+      }
     })();
 
     return () => {
       if (unlistenSingle) unlistenSingle();
       if (unlistenMulti) unlistenMulti();
+      if (unlistenMonLog) unlistenMonLog();
+      if (unlistenMonSbx) unlistenMonSbx();
     };
   }, []);
 
@@ -450,11 +525,43 @@ export function App() {
     try {
       await api.runFileInSandbox(fileId, selectedSession?.sessionId ?? null);
       await refreshSessions();
+      if (typeof api.getMonitorSnapshot === "function") {
+        const mon = await api.getMonitorSnapshot();
+        if (mon) setMonitor(mon);
+      }
     } catch (err) {
       setUiError(`Ошибка песочницы: ${String(err)}`);
     } finally {
       setSandboxBusyFileId(null);
     }
+  };
+
+  const handleRunLocalFileInSandbox = async (path: string) => {
+    setSandboxBusyFileId(-1);
+    setUiError(null);
+    try {
+      await api.runLocalFileInSandbox(path);
+      if (typeof api.getMonitorSnapshot === "function") {
+        const mon = await api.getMonitorSnapshot();
+        if (mon) setMonitor(mon);
+      }
+    } catch (err) {
+      setUiError(`Ошибка запуска в песочнице: ${String(err)}`);
+    } finally {
+      setSandboxBusyFileId(null);
+    }
+  };
+
+  const handleClearMonitorLogs = async () => {
+    if (typeof api.clearMonitorLogs === "function") {
+      const snap = await api.clearMonitorLogs();
+      setMonitor(snap);
+    }
+  };
+
+  const openMonitorForStage = (stage: StageFilter) => {
+    setMonitorStageFilter(stage);
+    setView("monitor");
   };
 
   const handleRelease = (approvedYellowIds: number[]) =>
@@ -542,6 +649,42 @@ export function App() {
   const effectiveLimitKbps = settings?.altSpeedEnabled
     ? (settings.altDownloadLimitKbps ?? 512)
     : (settings?.downloadLimitKbps ?? 0);
+
+  const stageCounts = useMemo(() => {
+    const c: Record<PipelineStage, { total: number; threats: number; warns: number }> = {
+      stage0: { total: 0, threats: 0, warns: 0 },
+      stage1: { total: 0, threats: 0, warns: 0 },
+      stage2: { total: 0, threats: 0, warns: 0 },
+      stage3: { total: 0, threats: 0, warns: 0 },
+      system: { total: 0, threats: 0, warns: 0 },
+    };
+    for (const l of monitor.logs) {
+      c[l.stage].total += 1;
+      if (l.level === "threat") c[l.stage].threats += 1;
+      if (l.level === "warn") c[l.stage].warns += 1;
+    }
+    return c;
+  }, [monitor.logs]);
+
+  const latestLog = monitor.logs.length > 0 ? monitor.logs[monitor.logs.length - 1] : null;
+  const totalThreatLogs =
+    stageCounts.stage0.threats +
+    stageCounts.stage1.threats +
+    stageCounts.stage2.threats +
+    stageCounts.stage3.threats;
+
+  const stageDotClass = (stage: PipelineStage): string => {
+    if (stage === "stage2" && (monitor.sandbox.running || sandboxBusyFileId !== null)) {
+      return "dot dot-yellow dot-pulse";
+    }
+    if (stage === "stage1" && selectedSession?.phase === "downloading") {
+      return "dot dot-green dot-pulse";
+    }
+    if (stageCounts[stage].threats > 0) return "dot dot-red";
+    if (stageCounts[stage].warns > 0) return "dot dot-yellow";
+    if (stageCounts[stage].total > 0) return "dot dot-green";
+    return "dot dot-neutral";
+  };
 
   return (
     <div
@@ -665,6 +808,29 @@ export function App() {
 
         <div className="toolbar-spacer" />
 
+        <button
+          type="button"
+          className={`btn btn-sm monitor-toggle-btn ${
+            view === "monitor" ? "active" : ""
+          }`}
+          onClick={() =>
+            setView((v) => (v === "monitor" ? "transfers" : "monitor"))
+          }
+          title="Открыть монитор изолированной среды и логи этапов"
+        >
+          <span
+            className={`dot ${
+              monitor.sandbox.running || sandboxBusyFileId !== null
+                ? "dot-yellow dot-pulse"
+                : totalThreatLogs > 0
+                  ? "dot-red"
+                  : "dot-green"
+            }`}
+          />
+          <span>Монитор среды</span>
+          <span className="mono tabular nav-count">{monitor.logs.length}</span>
+        </button>
+
         <input
           type="search"
           className="input input-sm toolbar-search"
@@ -673,6 +839,69 @@ export function App() {
           onChange={(e) => setSearchQuery(e.target.value)}
         />
       </header>
+
+      {/* Top Stage Pipeline & Live Environment Telemetry Bar */}
+      <div
+        className="top-stage-bar"
+        role="navigation"
+        aria-label="Этапы безопасности и монитор среды"
+      >
+        <div className="stage-pills-group">
+          {(
+            [
+              ["stage0", "Этап 0 · Pre-check"],
+              ["stage1", "Этап 1 · Карантин/Скан"],
+              ["stage2", "Этап 2 · Песочница bwrap"],
+              ["stage3", "Этап 3 · Выдача"],
+            ] as Array<[PipelineStage, string]>
+          ).map(([stageKey, label], idx) => (
+            <React.Fragment key={stageKey}>
+              {idx > 0 && <span className="stage-arrow">→</span>}
+              <button
+                type="button"
+                className={`stage-pill ${
+                  view === "monitor" && monitorStageFilter === stageKey
+                    ? "active"
+                    : ""
+                }`}
+                onClick={() => openMonitorForStage(stageKey)}
+                title={`Открыть логи этапа: ${label}`}
+              >
+                <span className={stageDotClass(stageKey)} />
+                <span>{label}</span>
+                <span className="mono tabular stage-pill-cnt">
+                  {stageCounts[stageKey].total}
+                </span>
+              </button>
+            </React.Fragment>
+          ))}
+        </div>
+
+        <button
+          type="button"
+          className="stage-live-ticker mono"
+          onClick={() => openMonitorForStage("all")}
+          title="Нажмите, чтобы открыть полный живой журнал монитора среды"
+        >
+          {monitor.sandbox.running ? (
+            <span className="ticker-active">
+              ● bwrap: {monitor.sandbox.fileName ?? "выполнение"} (процессов:{" "}
+              {monitor.sandbox.spawnedProcesses.length}, сеть:{" "}
+              {monitor.sandbox.networkAttempts.length})
+            </span>
+          ) : latestLog ? (
+            <span>
+              [{latestLog.substage}]{" "}
+              {latestLog.fileName ? `${latestLog.fileName}: ` : ""}
+              {latestLog.message}
+            </span>
+          ) : (
+            <span className="text-muted">
+              Изолированная среда готова · нажмите для просмотра логов
+            </span>
+          )}
+        </button>
+      </div>
 
       <div className="desktop-body">
         {/* Left qBittorrent-style Sidebar */}
@@ -1171,6 +1400,20 @@ export function App() {
                 </section>
               )}
             </div>
+          )}
+
+          {view === "monitor" && (
+            <EnvironmentMonitor
+              monitor={monitor}
+              selectedSession={selectedSession}
+              stageFilter={monitorStageFilter}
+              onStageFilterChange={setMonitorStageFilter}
+              sandboxBusy={sandboxBusyFileId !== null}
+              onRunQuarantineFileInSandbox={handleRunSandbox}
+              onRunLocalFileInSandbox={handleRunLocalFileInSandbox}
+              onClearLogs={handleClearMonitorLogs}
+              onBackToTransfers={() => setView("transfers")}
+            />
           )}
 
           {view === "environment" && (

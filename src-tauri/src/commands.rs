@@ -2,9 +2,10 @@ use crate::analyzer::yara::YaraEngine;
 use crate::config::ConfigStore;
 use crate::models::{
     AppSettings, CreateTorrentRequest, CreateTorrentResultInfo, DownloadSessionSnapshot,
-    EnvDiagnosticsReport, MultiSessionSnapshot, PrecheckReport, ReleaseResult, ReportExportFormat,
-    SandboxReport, ThreatDecisionAction,
+    EnvDiagnosticsReport, MonitorLogLevel, MonitorSnapshot, MultiSessionSnapshot, PipelineStage,
+    PrecheckReport, ReleaseResult, ReportExportFormat, SandboxReport, ThreatDecisionAction,
 };
+use crate::monitor::MonitorLogBus;
 use crate::os_adapter::probe_environment;
 use crate::quarantine::LinuxQuarantineBackend;
 use crate::report::export::render_report;
@@ -19,10 +20,13 @@ use tauri::{AppHandle, Emitter, State};
 
 pub const SNAPSHOT_EVENT: &str = "pipeline://snapshot";
 pub const SESSIONS_EVENT: &str = "pipeline://sessions";
+pub const MONITOR_LOG_EVENT: &str = "monitor://log";
+pub const MONITOR_SANDBOX_EVENT: &str = "monitor://sandbox";
 
 pub struct AppState {
     pub config_store: ConfigStore,
     pub settings: RwLock<AppSettings>,
+    pub monitor: Arc<MonitorLogBus>,
     pub pipeline: Arc<TorrentPipelineManager>,
     pub pending_launch_inputs: RwLock<Vec<String>>,
 }
@@ -35,7 +39,23 @@ impl AppState {
             .unwrap_or_else(|_| ConfigStore::default_settings());
         let quarantine = Arc::new(LinuxQuarantineBackend::new());
         let sandbox = default_sandbox_backend();
-        let pipeline = Arc::new(TorrentPipelineManager::new(quarantine, sandbox));
+        let monitor = Arc::new(MonitorLogBus::new());
+        monitor.log(
+            PipelineStage::System,
+            "init",
+            MonitorLogLevel::Ok,
+            None,
+            None,
+            format!(
+                "SaveTorrent запущен в автономном режиме (без фонового демона). Карантин: {}",
+                initial_settings.quarantine_dir.display()
+            ),
+        );
+        let pipeline = Arc::new(TorrentPipelineManager::new(
+            quarantine,
+            sandbox,
+            monitor.clone(),
+        ));
 
         // Capture .torrent file paths or magnet:? URIs passed via OS launcher / file association
         let launch_inputs: Vec<String> = std::env::args()
@@ -47,12 +67,40 @@ impl AppState {
             })
             .collect();
 
+        if !launch_inputs.is_empty() {
+            monitor.log(
+                PipelineStage::Stage0,
+                "cli",
+                MonitorLogLevel::Info,
+                None,
+                None,
+                format!(
+                    "Получены аргументы запуска ОС ({}): переданы на Этап 0 (Pre-check)",
+                    launch_inputs.len()
+                ),
+            );
+        }
+
         Self {
             config_store,
             settings: RwLock::new(initial_settings),
+            monitor,
             pipeline,
             pending_launch_inputs: RwLock::new(launch_inputs),
         }
+    }
+
+    pub fn attach_monitor_emitter(&self, app: AppHandle) {
+        let app_log = app.clone();
+        let app_sbx = app;
+        self.monitor.set_listeners(
+            move |entry| {
+                let _ = app_log.emit(MONITOR_LOG_EVENT, &entry);
+            },
+            move |sbx| {
+                let _ = app_sbx.emit(MONITOR_SANDBOX_EVENT, &sbx);
+            },
+        );
     }
 
     pub fn emit_all(&self, app: &AppHandle, changed_snap: Option<&DownloadSessionSnapshot>) {
@@ -78,6 +126,29 @@ fn err_str(e: impl std::fmt::Display) -> String {
 }
 
 #[tauri::command]
+pub fn get_monitor_snapshot(state: State<'_, AppState>) -> Result<MonitorSnapshot, String> {
+    Ok(state.monitor.snapshot())
+}
+
+#[tauri::command]
+pub fn clear_monitor_logs(state: State<'_, AppState>) -> Result<MonitorSnapshot, String> {
+    Ok(state.monitor.clear_logs())
+}
+
+#[tauri::command]
+pub async fn run_local_file_in_sandbox(
+    path: String,
+    state: State<'_, AppState>,
+) -> Result<SandboxReport, String> {
+    let settings = state.settings.read().clone();
+    state
+        .pipeline
+        .run_local_file_in_sandbox(&PathBuf::from(path), &settings)
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
 pub fn take_pending_launch_inputs(state: State<'_, AppState>) -> Result<Vec<String>, String> {
     let mut guard = state.pending_launch_inputs.write();
     Ok(std::mem::take(&mut *guard))
@@ -86,9 +157,28 @@ pub fn take_pending_launch_inputs(state: State<'_, AppState>) -> Result<Vec<Stri
 #[tauri::command]
 pub async fn get_env_diagnostics(state: State<'_, AppState>) -> Result<EnvDiagnosticsReport, String> {
     let settings = state.settings.read().clone();
-    tokio::task::spawn_blocking(move || probe_environment(&settings))
+    let rep = tokio::task::spawn_blocking(move || probe_environment(&settings))
         .await
-        .map_err(err_str)
+        .map_err(err_str)?;
+    let ready = rep.items.iter().filter(|i| i.available).count();
+    state.monitor.log(
+        PipelineStage::System,
+        "diagnostics",
+        if rep.all_critical_ready {
+            MonitorLogLevel::Ok
+        } else {
+            MonitorLogLevel::Warn
+        },
+        None,
+        None,
+        format!(
+            "Диагностика среды ({}/{}): доступно инструментов {ready}/{}",
+            rep.os_name,
+            rep.arch,
+            rep.items.len()
+        ),
+    );
+    Ok(rep)
 }
 
 #[tauri::command]
@@ -108,6 +198,17 @@ pub async fn update_settings(
     let saved = state.config_store.save(&new_settings).map_err(err_str)?;
     *state.settings.write() = saved.clone();
     state.pipeline.apply_speed_limits(&saved).await;
+    state.monitor.log(
+        PipelineStage::System,
+        "settings",
+        MonitorLogLevel::Info,
+        None,
+        None,
+        format!(
+            "Настройки обновлены (DHT={}, LSD={}, лимит={} КБ/с, таймаут bwrap={}с)",
+            saved.enable_dht, saved.enable_lsd, saved.download_limit_kbps, saved.sandbox_timeout_secs
+        ),
+    );
     state.emit_all(&app, None);
     Ok(saved)
 }
@@ -125,6 +226,24 @@ pub async fn toggle_alt_speed(
         saved
     };
     state.pipeline.apply_speed_limits(&updated).await;
+    state.monitor.log(
+        PipelineStage::System,
+        "ratelimit",
+        MonitorLogLevel::Info,
+        None,
+        None,
+        if updated.alt_speed_enabled {
+            format!(
+                "Включён альтернативный лимит скорости: {} КБ/с",
+                updated.alt_download_limit_kbps
+            )
+        } else {
+            format!(
+                "Выключен альтернативный лимит (обычный: {} КБ/с)",
+                updated.download_limit_kbps
+            )
+        },
+    );
     state.emit_all(&app, None);
     Ok(updated)
 }
@@ -236,6 +355,14 @@ pub async fn remove_session(
         .remove_session(&session_id, purge_quarantine, &settings)
         .await
         .map_err(err_str)?;
+    state.monitor.log(
+        PipelineStage::Stage3,
+        "session:remove",
+        MonitorLogLevel::Info,
+        Some(&session_id),
+        None,
+        format!("Раздача удалена из списка (очистка карантина={purge_quarantine})"),
+    );
     state.emit_all(&app, None);
     Ok(multi)
 }
@@ -323,8 +450,16 @@ pub fn add_tracker(
 ) -> Result<DownloadSessionSnapshot, String> {
     let snap = state
         .pipeline
-        .add_tracker(&session_id, tracker_url)
+        .add_tracker(&session_id, tracker_url.clone())
         .map_err(err_str)?;
+    state.monitor.log(
+        PipelineStage::System,
+        "tracker",
+        MonitorLogLevel::Info,
+        Some(&session_id),
+        Some(&snap.torrent_name),
+        format!("Добавлен трекер: {tracker_url}"),
+    );
     state.emit_all(&app, Some(&snap));
     Ok(snap)
 }
@@ -356,6 +491,18 @@ pub async fn set_download_paused(
         .set_user_paused_for(session_id.as_deref(), paused)
         .await
         .map_err(err_str)?;
+    state.monitor.log(
+        PipelineStage::Stage1,
+        "queue",
+        MonitorLogLevel::Info,
+        Some(&snap.session_id),
+        Some(&snap.torrent_name),
+        if paused {
+            "Загрузка поставлена на паузу пользователем"
+        } else {
+            "Загрузка возобновлена пользователем"
+        },
+    );
     state.emit_all(&app, Some(&snap));
     Ok(snap)
 }
@@ -437,6 +584,20 @@ pub async fn release_verified_files(
         .map_err(err_str)?;
         (res, sm.snapshot.clone())
     };
+    state.monitor.log(
+        PipelineStage::Stage3,
+        "release",
+        MonitorLogLevel::Ok,
+        Some(&sid),
+        Some(&updated_snap.torrent_name),
+        format!(
+            "Выдача в «Загрузки» завершена: перенесено {}, пропущено {}, карантин очищен={} -> {}",
+            result.released_files.len(),
+            result.skipped_files.len(),
+            result.quarantine_purged,
+            result.target_directory
+        ),
+    );
     state.pipeline.persist();
     state.emit_all(&app, Some(&updated_snap));
     Ok(result)
@@ -455,10 +616,18 @@ pub fn export_report(
         .ok_or_else(|| "Отчёт ещё не сформирован — нет активной раздачи".to_string())?;
     let snap = target_arc.read().snapshot.clone();
     let rendered = render_report(&snap, format).map_err(err_str)?;
-    if let Some(dest) = destination_path
+    if let Some(ref dest) = destination_path
         && !dest.trim().is_empty()
     {
-        fs::write(&dest, rendered.as_bytes()).map_err(err_str)?;
+        fs::write(dest, rendered.as_bytes()).map_err(err_str)?;
+        state.monitor.log(
+            PipelineStage::Stage3,
+            "export",
+            MonitorLogLevel::Info,
+            Some(&snap.session_id),
+            Some(&snap.torrent_name),
+            format!("Отчёт ({format:?}) сохранён: {dest}"),
+        );
     }
     Ok(rendered)
 }
@@ -466,6 +635,19 @@ pub fn export_report(
 #[tauri::command]
 pub async fn create_torrent(
     request: CreateTorrentRequest,
+    state: State<'_, AppState>,
 ) -> Result<CreateTorrentResultInfo, String> {
-    create_torrent_file(request).await.map_err(err_str)
+    let res = create_torrent_file(request).await.map_err(err_str)?;
+    state.monitor.log(
+        PipelineStage::System,
+        "creator",
+        MonitorLogLevel::Ok,
+        None,
+        Some(&res.output_path),
+        format!(
+            "Создан .torrent-файл (файлов: {}, infoHash: {})",
+            res.files_count, res.info_hash
+        ),
+    );
+    Ok(res)
 }
