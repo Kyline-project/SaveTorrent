@@ -6,7 +6,6 @@ import type {
   ReportExportFormat,
 } from "../types/models";
 import { formatBytes } from "../api/tauri";
-import { ShieldIcon } from "./Icons";
 
 interface Props {
   snapshot: DownloadSessionSnapshot;
@@ -62,7 +61,7 @@ export const ReleaseSummaryPanel: React.FC<Props> = ({
 
     const rendered = await onExport(format, destPath);
     if (destPath) {
-      setExportStatus(`Отчёт сохранён в файл: ${destPath}`);
+      setExportStatus(`Отчёт сохранён: ${destPath}`);
     } else {
       const blob = new Blob([rendered], { type: "text/plain;charset=utf-8" });
       const url = URL.createObjectURL(blob);
@@ -71,174 +70,147 @@ export const ReleaseSummaryPanel: React.FC<Props> = ({
       a.download = `SaveTorrent_Report.${ext}`;
       a.click();
       URL.revokeObjectURL(url);
-      setExportStatus(`Отчёт (${format.toUpperCase()}) сформирован и выгружен.`);
+      setExportStatus(`Отчёт (${format.toUpperCase()}) выгружен.`);
     }
   };
 
   return (
-    <section className="panel" aria-label="Панель выпуска в Загрузки">
-      <div className="panel-header">
-        <h2 className="panel-title">
-          <ShieldIcon size={20} color="#10b981" />
-          Этап 3. Итоговая сводка, экспорт отчёта и выпуск в «Загрузки»
-        </h2>
-        <div style={{ display: "flex", gap: "0.45rem", flexWrap: "wrap" }}>
-          <button
-            type="button"
-            className="btn"
-            disabled={busy}
-            onClick={() => void handleExport("json")}
-          >
-            Экспорт JSON
-          </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={busy}
-            onClick={() => void handleExport("markdown")}
-          >
-            Экспорт Markdown
-          </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={busy}
-            onClick={() => void handleExport("html")}
-          >
-            Экспорт HTML
-          </button>
-        </div>
-      </div>
-
-      {exportStatus && (
-        <div
-          className="hint-code"
-          style={{ marginBottom: "1rem", color: "#34d399" }}
-        >
-          {exportStatus}
-        </div>
-      )}
-
-      <div className="stat-row">
-        <div className="stat-box">
-          <div style={{ color: "var(--text-muted)", fontSize: "0.82rem" }}>
-            Чистые файлы (Green)
-          </div>
-          <div className="stat-num" style={{ color: "#34d399" }}>
+    <div style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+      <div className="metric-strip">
+        <div className="metric-cell">
+          <div className="metric-label">Чистые (Green)</div>
+          <div className="metric-value" style={{ color: "var(--ok)" }}>
             {cleanFiles.length}
           </div>
         </div>
-        <div className="stat-box">
-          <div style={{ color: "var(--text-muted)", fontSize: "0.82rem" }}>
-            С предупреждениями (Yellow)
-          </div>
-          <div className="stat-num" style={{ color: "#fbbf24" }}>
+        <div className="metric-cell">
+          <div className="metric-label">Внимание (Yellow)</div>
+          <div className="metric-value" style={{ color: "var(--warn)" }}>
             {yellowFiles.length}
           </div>
         </div>
-        <div className="stat-box">
-          <div style={{ color: "var(--text-muted)", fontSize: "0.82rem" }}>
-            Обнаружено угроз (Red)
-          </div>
-          <div className="stat-num" style={{ color: "#f87171" }}>
+        <div className="metric-cell">
+          <div className="metric-label">Угрозы (Red)</div>
+          <div className="metric-value" style={{ color: "var(--danger)" }}>
             {redFiles.length}
           </div>
         </div>
-        <div className="stat-box">
-          <div style={{ color: "var(--text-muted)", fontSize: "0.82rem" }}>
-            Исключено / удалено
-          </div>
-          <div className="stat-num">{excludedFiles.length}</div>
+        <div className="metric-cell">
+          <div className="metric-label">Исключено / удалено</div>
+          <div className="metric-value">{excludedFiles.length}</div>
         </div>
       </div>
 
-      {yellowFiles.length > 0 && snapshot.phase !== "released" && (
-        <div className="dep-warning" style={{ marginBottom: "1rem" }}>
-          <div style={{ fontWeight: 700, marginBottom: "0.45rem" }}>
-            Файлы с жёлтым статусом требуют вашего явного подтверждения для переноса в «Загрузки»:
-          </div>
-          {yellowFiles.map((yf) => (
-            <label
-              key={yf.fileId}
-              style={{
-                display: "flex",
-                alignItems: "center",
-                gap: "0.55rem",
-                padding: "0.3rem 0",
-                cursor: "pointer",
-              }}
+      <section className="surface" aria-label="Панель выпуска в Загрузки">
+        <div className="surface-header">
+          <h2 className="surface-title">Этап 3 · Выдача файлов и экспорт отчёта</h2>
+          <div style={{ display: "flex", gap: "6px" }}>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => void handleExport("json")}
             >
-              <input
-                type="checkbox"
-                checked={Boolean(approvedYellow[yf.fileId])}
-                onChange={(e) =>
-                  setApprovedYellow((prev) => ({
-                    ...prev,
-                    [yf.fileId]: e.target.checked,
-                  }))
-                }
-              />
-              <span className="mono">{yf.displayName}</span>
-              <span style={{ color: "var(--text-muted)", fontSize: "0.8rem" }}>
-                ({formatBytes(yf.sizeBytes)})
-              </span>
-            </label>
-          ))}
-        </div>
-      )}
-
-      <div
-        style={{
-          fontSize: "0.84rem",
-          color: "var(--text-muted)",
-          marginBottom: "1rem",
-        }}
-      >
-        Политика безопасности выдачи: ни один скачанный файл{" "}
-        <strong>никогда не запускается автоматически</strong>. Файлы со статусом{" "}
-        <code>Red (Угроза)</code> заблокированы к выдаче, а временная папка карантина
-        будет полностью удалена сразу после переноса.
-      </div>
-
-      {snapshot.phase !== "released" && (
-        <button
-          type="button"
-          className="btn btn-success"
-          disabled={
-            busy ||
-            !readyToRelease ||
-            cleanFiles.length + approvedYellowIds.length === 0
-          }
-          onClick={() => void onRelease(approvedYellowIds)}
-        >
-          Перенести проверенные файлы в «Загрузки» (
-          {cleanFiles.length + approvedYellowIds.length}) и очистить карантин
-        </button>
-      )}
-
-      {(lastRelease || snapshot.releasedTo) && (
-        <div
-          className="verdict-box"
-          style={{
-            marginTop: "1rem",
-            borderColor: "#10b981",
-            background: "rgba(16, 185, 129, 0.08)",
-          }}
-        >
-          <strong style={{ color: "#34d399" }}>
-            Выдача завершена, карантин полностью очищен!
-          </strong>
-          <div className="mono" style={{ marginTop: "0.35rem" }}>
-            Целевая папка: {lastRelease?.targetDirectory ?? snapshot.releasedTo}
+              Экспорт JSON
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => void handleExport("markdown")}
+            >
+              Экспорт Markdown
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={() => void handleExport("html")}
+            >
+              Экспорт HTML
+            </button>
           </div>
-          {lastRelease && (
-            <div style={{ fontSize: "0.82rem", marginTop: "0.3rem" }}>
-              Перенесено файлов: {lastRelease.releasedFiles.length} • Пропущено/исключено:{" "}
-              {lastRelease.skippedFiles.length}
+        </div>
+
+        <div className="surface-body" style={{ display: "flex", flexDirection: "column", gap: "12px" }}>
+          {exportStatus && (
+            <div className="notice-bar notice-ok mono">{exportStatus}</div>
+          )}
+
+          {yellowFiles.length > 0 && snapshot.phase !== "released" && (
+            <div className="notice-bar notice-warn">
+              <div style={{ fontWeight: 600, marginBottom: "6px" }}>
+                Подтверждение жёлтых (подозрительных) файлов к переносу:
+              </div>
+              {yellowFiles.map((yf) => (
+                <label
+                  key={yf.fileId}
+                  style={{
+                    display: "flex",
+                    alignItems: "center",
+                    gap: "8px",
+                    padding: "3px 0",
+                    cursor: "pointer",
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={Boolean(approvedYellow[yf.fileId])}
+                    onChange={(e) =>
+                      setApprovedYellow((prev) => ({
+                        ...prev,
+                        [yf.fileId]: e.target.checked,
+                      }))
+                    }
+                  />
+                  <span className="mono">{yf.displayName}</span>
+                  <span className="mono tabular" style={{ color: "var(--text-muted)" }}>
+                    ({formatBytes(yf.sizeBytes)})
+                  </span>
+                </label>
+              ))}
+            </div>
+          )}
+
+          <div style={{ fontSize: "12px", color: "var(--text-secondary)" }}>
+            Перенесённые файлы получают права <code className="code-chip">0644</code> без автозапуска.
+            Файлы со статусом <code className="code-chip">Red</code> заблокированы к выдаче; временная папка карантина очищается сразу после переноса.
+          </div>
+
+          {snapshot.phase !== "released" && (
+            <div>
+              <button
+                type="button"
+                className="btn btn-ok"
+                disabled={
+                  busy ||
+                  !readyToRelease ||
+                  cleanFiles.length + approvedYellowIds.length === 0
+                }
+                onClick={() => void onRelease(approvedYellowIds)}
+              >
+                Перенести проверенные файлы в «Загрузки» (
+                {cleanFiles.length + approvedYellowIds.length}) и очистить карантин
+              </button>
+            </div>
+          )}
+
+          {(lastRelease || snapshot.releasedTo) && (
+            <div className="notice-bar notice-ok">
+              <strong>Выдача завершена, карантин очищен.</strong>
+              <div className="mono" style={{ marginTop: "4px" }}>
+                Папка: {lastRelease?.targetDirectory ?? snapshot.releasedTo}
+              </div>
+              {lastRelease && (
+                <div style={{ fontSize: "11.5px", marginTop: "2px" }}>
+                  Перенесено: {lastRelease.releasedFiles.length} · Пропущено:{" "}
+                  {lastRelease.skippedFiles.length}
+                </div>
+              )}
             </div>
           )}
         </div>
-      )}
-    </section>
+      </section>
+    </div>
   );
 };

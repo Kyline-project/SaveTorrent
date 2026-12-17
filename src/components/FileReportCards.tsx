@@ -5,7 +5,6 @@ import type {
   SecurityStatus,
 } from "../types/models";
 import { formatBytes } from "../api/tauri";
-import { TerminalIcon } from "./Icons";
 
 interface Props {
   snapshot: DownloadSessionSnapshot;
@@ -13,14 +12,37 @@ interface Props {
   onRunSandbox: (fileId: number) => Promise<void>;
 }
 
-function statusPill(status: SecurityStatus) {
+function dotCls(status: SecurityStatus): string {
   switch (status) {
     case "green":
-      return <span className="badge badge-green">Чисто</span>;
+      return "dot-green";
     case "yellow":
-      return <span className="badge badge-yellow">Внимание</span>;
+      return "dot-yellow";
     case "red":
-      return <span className="badge badge-red">Угроза</span>;
+      return "dot-red";
+  }
+}
+
+function statusTag(status: SecurityStatus) {
+  switch (status) {
+    case "green":
+      return (
+        <span className="tag tag-green">
+          <span className="dot dot-green" /> Чисто
+        </span>
+      );
+    case "yellow":
+      return (
+        <span className="tag tag-yellow">
+          <span className="dot dot-yellow" /> Внимание
+        </span>
+      );
+    case "red":
+      return (
+        <span className="tag tag-red">
+          <span className="dot dot-red" /> Угроза
+        </span>
+      );
   }
 }
 
@@ -29,18 +51,16 @@ export const FileReportCards: React.FC<Props> = ({
   sandboxBusyFileId,
   onRunSandbox,
 }) => {
-  const [expanded, setExpanded] = useState<Record<number, boolean>>(() => {
-    const init: Record<number, boolean> = {};
-    for (const f of snapshot.files) {
-      if (f.effectiveStatus !== "green" || f.sandbox !== null) {
-        init[f.fileId] = true;
-      }
-    }
-    return init;
-  });
+  const defaultSelectedId =
+    snapshot.files.find((f) => f.effectiveStatus === "red")?.fileId ??
+    snapshot.files.find((f) => f.effectiveStatus === "yellow")?.fileId ??
+    snapshot.files[0]?.fileId ??
+    0;
 
-  const toggle = (id: number) =>
-    setExpanded((prev) => ({ ...prev, [id]: !prev[id] }));
+  const [selectedId, setSelectedId] = useState<number>(defaultSelectedId);
+
+  const selectedFile: PipelineFileStatus | undefined =
+    snapshot.files.find((f) => f.fileId === selectedId) ?? snapshot.files[0];
 
   const canSandbox = (f: PipelineFileStatus) =>
     snapshot.phase !== "released" &&
@@ -51,270 +71,283 @@ export const FileReportCards: React.FC<Props> = ({
     f.state !== "downloading" &&
     f.state !== "scanning";
 
+  if (!selectedFile) {
+    return <div className="empty-state">Файлы в раздаче отсутствуют.</div>;
+  }
+
+  const s1 = selectedFile.stage1;
+  const sb = selectedFile.sandbox;
+
   return (
-    <section className="panel" aria-label="Детальный отчёт по файлам">
-      <div className="panel-header">
-        <h2 className="panel-title">
-          <TerminalIcon size={20} color="#38bdf8" />
-          Детальный отчёт по каждому файлу и динамическая песочница (Этап 2)
-        </h2>
-      </div>
-
-      {snapshot.files.map((f) => {
-        const isOpen = Boolean(expanded[f.fileId]);
-        const s1 = f.stage1;
-        const sb = f.sandbox;
-
-        return (
-          <div
+    <div className="split-view" aria-label="Детальный отчёт по файлам">
+      <aside className="split-list" aria-label="Список файлов раздачи">
+        {snapshot.files.map((f) => (
+          <button
             key={f.fileId}
-            className={`report-card status-${f.effectiveStatus}`}
+            type="button"
+            className={`split-list-item ${
+              f.fileId === selectedFile.fileId ? "selected" : ""
+            }`}
+            onClick={() => setSelectedId(f.fileId)}
           >
+            <div style={{ display: "flex", alignItems: "center", gap: "7px" }}>
+              <span className={`dot ${dotCls(f.effectiveStatus)}`} />
+              <span
+                className="mono"
+                style={{
+                  overflow: "hidden",
+                  textOverflow: "ellipsis",
+                  whiteSpace: "nowrap",
+                  fontWeight: 500,
+                }}
+              >
+                {f.displayName}
+              </span>
+            </div>
+            <div
+              className="tabular"
+              style={{
+                display: "flex",
+                justifyContent: "space-between",
+                fontSize: "11px",
+                color: "var(--text-muted)",
+                paddingLeft: "14px",
+              }}
+            >
+              <span>{formatBytes(f.sizeBytes)}</span>
+              <span>{f.sandbox ? "bwrap ✓" : f.state}</span>
+            </div>
+          </button>
+        ))}
+      </aside>
+
+      <div className="split-detail">
+        <div className="surface">
+          <div className="surface-header">
+            <div style={{ display: "flex", alignItems: "center", gap: "8px", minWidth: 0 }}>
+              <span className="mono" style={{ fontWeight: 600, wordBreak: "break-all" }}>
+                #{selectedFile.fileId + 1} · {selectedFile.displayName}
+              </span>
+              {statusTag(selectedFile.effectiveStatus)}
+            </div>
             <button
               type="button"
-              className="report-card-header"
-              onClick={() => toggle(f.fileId)}
-              aria-expanded={isOpen}
+              className="btn btn-primary"
+              disabled={!canSandbox(selectedFile) || sandboxBusyFileId !== null}
+              onClick={() => void onRunSandbox(selectedFile.fileId)}
             >
-              <div>
-                <div className="mono" style={{ fontWeight: 700 }}>
-                  #{f.fileId + 1} — {f.displayName}
-                </div>
-                <div
-                  style={{
-                    fontSize: "0.8rem",
-                    color: "var(--text-muted)",
-                    marginTop: "0.15rem",
-                  }}
-                >
-                  Размер: {formatBytes(f.sizeBytes)} • Состояние: {f.state}
-                </div>
-              </div>
-              <div style={{ display: "flex", alignItems: "center", gap: "0.6rem" }}>
-                {statusPill(f.effectiveStatus)}
-                <span style={{ color: "var(--text-muted)", fontSize: "0.85rem" }}>
-                  {isOpen ? "Свернуть ▲" : "Подробнее ▼"}
-                </span>
-              </div>
+              {sandboxBusyFileId === selectedFile.fileId
+                ? "Запуск в bwrap..."
+                : "Проверить в песочнице"}
             </button>
+          </div>
 
-            {isOpen && (
-              <div className="report-card-body">
-                {f.precheckAlerts.length > 0 && (
-                  <div className="verdict-box">
-                    <h4>
-                      <span>Этап 0: Предварительный анализ</span>
-                      {statusPill(f.precheckStatus)}
-                    </h4>
+          {selectedFile.precheckAlerts.length > 0 && (
+            <div className="surface-body" style={{ borderBottom: "1px solid var(--border)" }}>
+              <div style={{ fontSize: "11.5px", fontWeight: 600, color: "var(--text-secondary)", marginBottom: "4px" }}>
+                Предупреждения Этапа 0 (Pre-check):
+              </div>
+              <ul className="alert-list">
+                {selectedFile.precheckAlerts.map((a, i) => (
+                  <li
+                    key={i}
+                    style={{
+                      color: a.status === "red" ? "var(--danger)" : "var(--warn)",
+                    }}
+                  >
+                    {a.message}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {s1 ? (
+            <div className="kv-grid">
+              <div className="kv-row">
+                <div className="kv-key">Magic / MIME</div>
+                <div className="kv-val">
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: "8px" }}>
+                    <span>{s1.magic.summary}</span>
+                    {statusTag(s1.magic.status)}
+                  </div>
+                  {s1.magic.detectedMime && (
+                    <div className="mono" style={{ color: "var(--text-muted)", marginTop: "2px" }}>
+                      MIME: {s1.magic.detectedMime}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="kv-row">
+                <div className="kv-key">Статический анализ</div>
+                <div className="kv-val">
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: "8px" }}>
+                    <span>{s1.staticAnalysis.summary}</span>
+                    {statusTag(s1.staticAnalysis.status)}
+                  </div>
+                  {s1.staticAnalysis.maxSectionEntropy !== null && (
+                    <div className="mono tabular" style={{ color: "var(--text-muted)", marginTop: "2px" }}>
+                      Макс. энтропия секций: {s1.staticAnalysis.maxSectionEntropy} / 8.00
+                    </div>
+                  )}
+                  {s1.staticAnalysis.suspiciousImports.length > 0 && (
+                    <div className="mono" style={{ color: "var(--warn)", marginTop: "2px" }}>
+                      Импорты: {s1.staticAnalysis.suspiciousImports.join(", ")}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="kv-row">
+                <div className="kv-key">Распаковка архивов</div>
+                <div className="kv-val">
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: "8px" }}>
+                    <span>{s1.unpacker.summary}</span>
+                    {statusTag(s1.unpacker.status)}
+                  </div>
+                  {s1.unpacker.nestedFindings.length > 0 && (
                     <ul className="alert-list">
-                      {f.precheckAlerts.map((a, idx) => (
-                        <li key={idx}>{a.message}</li>
+                      {s1.unpacker.nestedFindings.map((nf, i) => (
+                        <li key={i}>
+                          <code className="code-chip">{nf.innerPath}</code> —{" "}
+                          {nf.reasons.join("; ")}
+                        </li>
                       ))}
                     </ul>
-                  </div>
-                )}
-
-                {s1 ? (
-                  <div className="verdict-grid">
-                    <div className="verdict-box">
-                      <h4>
-                        <span>1. Magic Bytes / MIME</span>
-                        {statusPill(s1.magic.status)}
-                      </h4>
-                      <div>{s1.magic.summary}</div>
-                      {s1.magic.detectedMime && (
-                        <div className="mono" style={{ fontSize: "0.77rem", color: "var(--text-muted)", marginTop: "0.25rem" }}>
-                          MIME: {s1.magic.detectedMime}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="verdict-box">
-                      <h4>
-                        <span>2. Статический анализ (PE/ELF/скрипт)</span>
-                        {statusPill(s1.staticAnalysis.status)}
-                      </h4>
-                      <div>{s1.staticAnalysis.summary}</div>
-                      {s1.staticAnalysis.maxSectionEntropy !== null && (
-                        <div style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.25rem" }}>
-                          Макс. энтропия секций: {s1.staticAnalysis.maxSectionEntropy} / 8.00
-                        </div>
-                      )}
-                      {s1.staticAnalysis.suspiciousImports.length > 0 && (
-                        <div className="mono" style={{ fontSize: "0.76rem", color: "#fcd34d", marginTop: "0.25rem" }}>
-                          Импорты: {s1.staticAnalysis.suspiciousImports.join(", ")}
-                        </div>
-                      )}
-                    </div>
-
-                    <div className="verdict-box">
-                      <h4>
-                        <span>3. Безопасная распаковка архивов/инсталляторов</span>
-                        {statusPill(s1.unpacker.status)}
-                      </h4>
-                      <div>{s1.unpacker.summary}</div>
-                      {s1.unpacker.nestedFindings.length > 0 && (
-                        <ul className="alert-list">
-                          {s1.unpacker.nestedFindings.map((nf, i) => (
-                            <li key={i}>
-                              <code>{nf.innerPath}</code>: {nf.reasons.join("; ")}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-
-                    <div className="verdict-box">
-                      <h4>
-                        <span>4. Антивирус ClamAV</span>
-                        {statusPill(s1.clamav.status)}
-                      </h4>
-                      <div>{s1.clamav.summary}</div>
-                    </div>
-
-                    <div className="verdict-box">
-                      <h4>
-                        <span>5. Правила YARA ({s1.yara.rulesEvaluated})</span>
-                        {statusPill(s1.yara.status)}
-                      </h4>
-                      <div>{s1.yara.summary}</div>
-                      {s1.yara.matches.length > 0 && (
-                        <ul className="alert-list">
-                          {s1.yara.matches.map((m, i) => (
-                            <li key={i}>
-                              <strong>{m.ruleName}</strong> [{m.severity}]:{" "}
-                              {m.description}
-                            </li>
-                          ))}
-                        </ul>
-                      )}
-                    </div>
-
-                    <div className="verdict-box">
-                      <h4>
-                        <span>6. SHA-256 и онлайн-репутация хэша</span>
-                        {statusPill(s1.reputation.status)}
-                      </h4>
-                      <div className="mono" style={{ fontSize: "0.75rem", wordBreak: "break-all" }}>
-                        SHA-256: {s1.reputation.sha256}
-                      </div>
-                      <div style={{ marginTop: "0.25rem" }}>{s1.reputation.summary}</div>
-                    </div>
-                  </div>
-                ) : (
-                  <div style={{ fontSize: "0.84rem", color: "var(--text-muted)", marginTop: "0.6rem" }}>
-                    Отчёт Этапа 1 появится сразу после докачки файла в карантин.
-                  </div>
-                )}
-
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                    flexWrap: "wrap",
-                    gap: "0.65rem",
-                    paddingTop: "0.4rem",
-                  }}
-                >
-                  <span style={{ fontSize: "0.82rem", color: "var(--text-muted)" }}>
-                    Этап 2: Изолированный запуск в bubblewrap (<code>--unshare-net</code>, одноразовый{" "}
-                    <code>tmpfs</code>, без доступа к <code>$HOME</code>; Windows PE/MSI — через Wine)
-                  </span>
-                  <button
-                    type="button"
-                    className="btn btn-primary"
-                    disabled={
-                      !canSandbox(f) || sandboxBusyFileId !== null
-                    }
-                    onClick={() => void onRunSandbox(f.fileId)}
-                  >
-                    {sandboxBusyFileId === f.fileId
-                      ? "Выполняется в песочнице bwrap..."
-                      : "Проверить в песочнице"}
-                  </button>
+                  )}
                 </div>
-
-                {sb && (
-                  <div className="verdict-box" style={{ borderColor: "#38bdf8" }}>
-                    <h4>
-                      <span>
-                        Отчёт динамической песочницы ({sb.backend}) — {sb.durationMs} мс
-                      </span>
-                      {statusPill(sb.status)}
-                    </h4>
-                    <div className="mono" style={{ fontSize: "0.78rem", marginBottom: "0.45rem" }}>
-                      Команда: {sb.executedCommand} • Код завершения:{" "}
-                      {sb.exitCode ?? "убит по таймауту"} • Таймаут:{" "}
-                      {sb.timedOut ? "Да" : "Нет"}
-                    </div>
-
-                    {sb.riskFlags.length > 0 && (
-                      <div style={{ marginBottom: "0.45rem", color: "#fca5a5" }}>
-                        <strong>Поведенческие флаги риска:</strong>
-                        <ul className="alert-list">
-                          {sb.riskFlags.map((rf, idx) => (
-                            <li key={idx}>{rf}</li>
-                          ))}
-                        </ul>
-                      </div>
-                    )}
-
-                    <div className="verdict-grid">
-                      <div>
-                        <strong>Дочерние процессы ({sb.spawnedProcesses.length}):</strong>
-                        {sb.spawnedProcesses.length === 0 ? (
-                          <div style={{ color: "var(--text-muted)" }}>Не зафиксировано</div>
-                        ) : (
-                          <ul className="alert-list mono">
-                            {sb.spawnedProcesses.map((p, i) => (
-                              <li key={i}>{p}</li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-
-                      <div>
-                        <strong>Изменения файловой системы ({sb.fileChanges.length}):</strong>
-                        {sb.fileChanges.length === 0 ? (
-                          <div style={{ color: "var(--text-muted)" }}>Файлы не создавались</div>
-                        ) : (
-                          <ul className="alert-list mono">
-                            {sb.fileChanges.map((fc, i) => (
-                              <li
-                                key={i}
-                                style={{
-                                  color: fc.persistenceSuspect ? "#f87171" : "inherit",
-                                }}
-                              >
-                                [{fc.changeKind}] {fc.path}{" "}
-                                {fc.persistenceSuspect ? "⚠️ АВТОЗАПУСК" : ""}
-                              </li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-
-                      <div>
-                        <strong>Сетевые обращения ({sb.networkAttempts.length}):</strong>
-                        {sb.networkAttempts.length === 0 ? (
-                          <div style={{ color: "var(--text-muted)" }}>Попыток нет</div>
-                        ) : (
-                          <ul className="alert-list mono">
-                            {sb.networkAttempts.map((na, i) => (
-                              <li key={i}>{na}</li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    </div>
-                  </div>
-                )}
               </div>
-            )}
+
+              <div className="kv-row">
+                <div className="kv-key">ClamAV</div>
+                <div className="kv-val">
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: "8px" }}>
+                    <span>{s1.clamav.summary}</span>
+                    {statusTag(s1.clamav.status)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="kv-row">
+                <div className="kv-key">YARA ({s1.yara.rulesEvaluated})</div>
+                <div className="kv-val">
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: "8px" }}>
+                    <span>{s1.yara.summary}</span>
+                    {statusTag(s1.yara.status)}
+                  </div>
+                  {s1.yara.matches.length > 0 && (
+                    <ul className="alert-list">
+                      {s1.yara.matches.map((m, i) => (
+                        <li key={i}>
+                          <strong>{m.ruleName}</strong> [{m.severity}]: {m.description}
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </div>
+
+              <div className="kv-row">
+                <div className="kv-key">SHA-256 / Репутация</div>
+                <div className="kv-val">
+                  <div style={{ display: "flex", justifyContent: "space-between", gap: "8px" }}>
+                    <span className="mono">{s1.reputation.sha256}</span>
+                    {statusTag(s1.reputation.status)}
+                  </div>
+                  <div style={{ color: "var(--text-secondary)", marginTop: "2px" }}>
+                    {s1.reputation.summary}
+                  </div>
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="empty-state">
+              Отчёт Этапа 1 появится после завершения загрузки файла в карантин.
+            </div>
+          )}
+        </div>
+
+        <div className="surface">
+          <div className="surface-header">
+            <h3 className="surface-title">
+              Этап 2 · Динамическая песочница (bwrap --unshare-net, tmpfs, Wine)
+            </h3>
+            {sb && statusTag(sb.status)}
           </div>
-        );
-      })}
-    </section>
+
+          {!sb ? (
+            <div className="surface-body" style={{ color: "var(--text-muted)", fontSize: "12px" }}>
+              Песочница не запускалась. Нажмите «Проверить в песочнице», чтобы выполнить файл без доступа к сети и домашнему каталогу.
+            </div>
+          ) : (
+            <div className="surface-body" style={{ display: "flex", flexDirection: "column", gap: "10px" }}>
+              <div className="mono tabular" style={{ color: "var(--text-secondary)", fontSize: "11.5px" }}>
+                backend: {sb.backend} · cmd: {sb.executedCommand} · exit: {sb.exitCode ?? "killed(timeout)"} · {sb.durationMs} ms
+              </div>
+
+              {sb.riskFlags.length > 0 && (
+                <div className="notice-bar notice-danger">
+                  <strong>Поведенческие флаги риска:</strong>
+                  <ul className="alert-list">
+                    {sb.riskFlags.map((rf, idx) => (
+                      <li key={idx}>{rf}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              <div className="kv-grid" style={{ border: "1px solid var(--border)", borderRadius: "var(--radius-sm)" }}>
+                <div className="kv-row">
+                  <div className="kv-key">Процессы ({sb.spawnedProcesses.length})</div>
+                  <div className="kv-val mono">
+                    {sb.spawnedProcesses.length === 0
+                      ? "—"
+                      : sb.spawnedProcesses.join("\n")}
+                  </div>
+                </div>
+                <div className="kv-row">
+                  <div className="kv-key">Файловая система ({sb.fileChanges.length})</div>
+                  <div className="kv-val mono">
+                    {sb.fileChanges.length === 0 ? (
+                      "—"
+                    ) : (
+                      <ul className="alert-list" style={{ margin: 0 }}>
+                        {sb.fileChanges.map((fc, i) => (
+                          <li
+                            key={i}
+                            style={{
+                              color: fc.persistenceSuspect ? "var(--danger)" : "inherit",
+                            }}
+                          >
+                            [{fc.changeKind}] {fc.path}
+                            {fc.persistenceSuspect ? " [PERSISTENCE]" : ""}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                </div>
+                <div className="kv-row">
+                  <div className="kv-key">Сеть ({sb.networkAttempts.length})</div>
+                  <div className="kv-val mono">
+                    {sb.networkAttempts.length === 0
+                      ? "Попыток нет"
+                      : sb.networkAttempts.join("\n")}
+                  </div>
+                </div>
+              </div>
+
+              {(sb.stdoutPreview || sb.stderrPreview) && (
+                <div className="terminal-log">
+                  {sb.stdoutPreview && `[stdout]\n${sb.stdoutPreview}\n`}
+                  {sb.stderrPreview && `[stderr]\n${sb.stderrPreview}`}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
   );
 };

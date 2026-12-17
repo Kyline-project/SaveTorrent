@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { api } from "./api/tauri";
+import { api, formatBytes } from "./api/tauri";
 import type {
   AppSettings,
   DownloadSessionSnapshot,
@@ -23,6 +23,14 @@ import {
 } from "./components/Icons";
 
 type TabKey = "overview" | "pipeline" | "reports" | "release" | "settings";
+
+const TAB_TITLES: Record<TabKey, string> = {
+  overview: "Загрузка и предварительная проверка (Pre-check)",
+  pipeline: "Очередь карантина и автоскан",
+  reports: "Инспектор файлов и песочница (bwrap)",
+  release: "Выдача в «Загрузки» и экспорт",
+  settings: "Настройки",
+};
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabKey>("overview");
@@ -182,155 +190,245 @@ export default function App() {
     void refreshDiagnostics();
   };
 
+  const clamItem = diagnostics?.items.find((i) => i.id === "clamav");
+  const bwrapItem = diagnostics?.items.find((i) => i.id === "bwrap");
+  const wineItem = diagnostics?.items.find((i) => i.id === "wine");
+
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="brand">
-          <ShieldIcon size={28} color="#10b981" />
-          <div>
-            <div className="brand-title">SaveTorrent <span className="badge badge-neutral" style={{ marginLeft: "0.35rem", fontSize: "0.72rem" }}>beta 0.1.2</span></div>
-            <div className="brand-sub">
-              Карантинный BitTorrent-менеджер с двухэтапной проверкой (Linux + Wine/Proton Threat Model)
+    <div className="desktop-shell">
+      <div className="desktop-body">
+        <aside className="sidebar" aria-label="Навигация SaveTorrent">
+          <div className="sidebar-brand">
+            <ShieldIcon size={24} color="#3fb950" />
+            <div>
+              <div className="sidebar-brand-name">SaveTorrent</div>
+              <div className="sidebar-brand-ver">beta 0.1.2 · linux</div>
             </div>
           </div>
-        </div>
 
-        <nav className="nav-tabs" aria-label="Разделы SaveTorrent">
-          <button
-            type="button"
-            className={`nav-tab ${activeTab === "overview" ? "active" : ""}`}
-            onClick={() => setActiveTab("overview")}
-          >
-            <FolderIcon size={16} />
-            Диагностика и Pre-check
-          </button>
-          <button
-            type="button"
-            className={`nav-tab ${activeTab === "pipeline" ? "active" : ""}`}
-            onClick={() => setActiveTab("pipeline")}
-          >
-            <ShieldIcon size={16} />
-            Монитор карантина
-            {snapshot?.phase === "pausedOnThreat" && (
-              <span className="badge badge-red">УГРОЗА</span>
-            )}
-          </button>
-          <button
-            type="button"
-            className={`nav-tab ${activeTab === "reports" ? "active" : ""}`}
-            onClick={() => setActiveTab("reports")}
-          >
-            <TerminalIcon size={16} />
-            Отчёт и песочница
-          </button>
-          <button
-            type="button"
-            className={`nav-tab ${activeTab === "release" ? "active" : ""}`}
-            onClick={() => setActiveTab("release")}
-          >
-            Выдача в «Загрузки»
-          </button>
-          <button
-            type="button"
-            className={`nav-tab ${activeTab === "settings" ? "active" : ""}`}
-            onClick={() => setActiveTab("settings")}
-          >
-            <SettingsIcon size={16} />
-            Настройки
-          </button>
-        </nav>
-      </header>
-
-      <main className="main-content">
-        {uiError && (
-          <div className="threat-banner" role="alert">
-            <div
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-              }}
+          <nav className="sidebar-nav">
+            <div className="sidebar-section-label">Конвейер</div>
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "overview" ? "active" : ""}`}
+              onClick={() => setActiveTab("overview")}
             >
-              <span>{uiError}</span>
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setUiError(null)}
-              >
-                Закрыть
-              </button>
+              <span className="nav-item-left">
+                <FolderIcon size={15} />
+                <span>Pre-check и среда</span>
+              </span>
+            </button>
+
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "pipeline" ? "active" : ""}`}
+              onClick={() => setActiveTab("pipeline")}
+            >
+              <span className="nav-item-left">
+                <ShieldIcon size={15} />
+                <span>Карантин</span>
+              </span>
+              {snapshot?.phase === "pausedOnThreat" && (
+                <span className="dot dot-red" title="Обнаружена угроза" />
+              )}
+            </button>
+
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "reports" ? "active" : ""}`}
+              onClick={() => setActiveTab("reports")}
+            >
+              <span className="nav-item-left">
+                <TerminalIcon size={15} />
+                <span>Отчёт и bwrap</span>
+              </span>
+              {snapshot && (
+                <span className="mono tabular" style={{ fontSize: "11px", color: "var(--text-muted)" }}>
+                  {snapshot.files.length}
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "release" ? "active" : ""}`}
+              onClick={() => setActiveTab("release")}
+            >
+              <span className="nav-item-left">
+                <FolderIcon size={15} />
+                <span>Выдача в «Загрузки»</span>
+              </span>
+            </button>
+
+            <div className="nav-divider" />
+            <div className="sidebar-section-label">Система</div>
+
+            <button
+              type="button"
+              className={`nav-item ${activeTab === "settings" ? "active" : ""}`}
+              onClick={() => setActiveTab("settings")}
+            >
+              <span className="nav-item-left">
+                <SettingsIcon size={15} />
+                <span>Настройки</span>
+              </span>
+            </button>
+          </nav>
+
+          <div className="sidebar-footer">
+            <div className="sidebar-footer-title">Движки защиты</div>
+            <div className="env-mini-list">
+              <div className="env-mini-row">
+                <span>ClamAV</span>
+                <span className={`dot ${clamItem?.available ? "dot-green" : "dot-yellow"}`} />
+              </div>
+              <div className="env-mini-row">
+                <span>bubblewrap</span>
+                <span className={`dot ${bwrapItem?.available ? "dot-green" : "dot-yellow"}`} />
+              </div>
+              <div className="env-mini-row">
+                <span>Wine (PE/MSI)</span>
+                <span className={`dot ${wineItem?.available ? "dot-green" : "dot-neutral"}`} />
+              </div>
             </div>
           </div>
-        )}
+        </aside>
 
-        {activeTab === "overview" && (
-          <>
-            <PrecheckPanel
-              precheck={precheck}
-              busy={busy}
-              onOpenTorrentPath={handleOpenTorrentPath}
-              onOpenTorrentBytes={handleOpenTorrentBytes}
-              onResolveMagnet={handleResolveMagnet}
-              onStartDownload={handleStartDownload}
-            />
-            <EnvDiagnosticsPanel
-              report={diagnostics}
-              loading={diagLoading}
-              onRefresh={() => void refreshDiagnostics()}
-            />
-          </>
-        )}
+        <div className="workspace">
+          <header className="toolbar">
+            <div className="toolbar-left">
+              <h1 className="toolbar-title">{TAB_TITLES[activeTab]}</h1>
+              {snapshot && (
+                <span className="toolbar-meta mono">
+                  · {snapshot.torrentName} ({snapshot.infoHash.slice(0, 10)})
+                </span>
+              )}
+            </div>
+            <div className="toolbar-actions">
+              {snapshot?.phase === "pausedOnThreat" && (
+                <button
+                  type="button"
+                  className="btn btn-danger"
+                  onClick={() => setActiveTab("pipeline")}
+                >
+                  Угроза: требуется решение
+                </button>
+              )}
+            </div>
+          </header>
 
-        {activeTab === "pipeline" &&
-          (snapshot ? (
-            <DownloadScanMonitor
-              snapshot={snapshot}
-              busy={busy}
-              onTogglePause={handleTogglePause}
-              onEmergencyAbort={handleEmergencyAbort}
-              onThreatDecision={handleThreatDecision}
-            />
+          {uiError && (
+            <div style={{ padding: "10px 16px 0" }}>
+              <div className="notice-bar notice-danger" role="alert" style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "10px" }}>
+                <span>{uiError}</span>
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => setUiError(null)}
+                >
+                  Закрыть
+                </button>
+              </div>
+            </div>
+          )}
+
+          {activeTab === "reports" && snapshot ? (
+            <div className="workspace-split-host">
+              <FileReportCards
+                snapshot={snapshot}
+                sandboxBusyFileId={sandboxBusyFileId}
+                onRunSandbox={handleRunSandbox}
+              />
+            </div>
           ) : (
-            <section className="panel">
-              Активной загрузки в карантин пока нет. Откройте{" "}
-              <code>.torrent</code> или magnet-ссылку во вкладке «Диагностика и
-              Pre-check».
-            </section>
-          ))}
+            <main className="workspace-scroll">
+              {activeTab === "overview" && (
+                <>
+                  <PrecheckPanel
+                    precheck={precheck}
+                    busy={busy}
+                    onOpenTorrentPath={handleOpenTorrentPath}
+                    onOpenTorrentBytes={handleOpenTorrentBytes}
+                    onResolveMagnet={handleResolveMagnet}
+                    onStartDownload={handleStartDownload}
+                  />
+                  <EnvDiagnosticsPanel
+                    report={diagnostics}
+                    loading={diagLoading}
+                    onRefresh={() => void refreshDiagnostics()}
+                  />
+                </>
+              )}
 
-        {activeTab === "reports" &&
-          (snapshot ? (
-            <FileReportCards
-              snapshot={snapshot}
-              sandboxBusyFileId={sandboxBusyFileId}
-              onRunSandbox={handleRunSandbox}
-            />
+              {activeTab === "pipeline" &&
+                (snapshot ? (
+                  <DownloadScanMonitor
+                    snapshot={snapshot}
+                    busy={busy}
+                    onTogglePause={handleTogglePause}
+                    onEmergencyAbort={handleEmergencyAbort}
+                    onThreatDecision={handleThreatDecision}
+                  />
+                ) : (
+                  <section className="surface">
+                    <div className="empty-state">
+                      Нет активной загрузки. Откройте <code>.torrent</code> или magnet-ссылку в разделе «Pre-check и среда».
+                    </div>
+                  </section>
+                ))}
+
+              {activeTab === "reports" && !snapshot && (
+                <section className="surface">
+                  <div className="empty-state">
+                    Инспектор файлов и песочница станут доступны после старта загрузки в карантин.
+                  </div>
+                </section>
+              )}
+
+              {activeTab === "release" &&
+                (snapshot ? (
+                  <ReleaseSummaryPanel
+                    snapshot={snapshot}
+                    busy={busy}
+                    lastRelease={lastRelease}
+                    onRelease={handleRelease}
+                    onExport={handleExport}
+                  />
+                ) : (
+                  <section className="surface">
+                    <div className="empty-state">
+                      Нет проверенных файлов для выдачи в «Загрузки».
+                    </div>
+                  </section>
+                ))}
+
+              {activeTab === "settings" && settings && (
+                <SettingsView settings={settings} onSave={handleSaveSettings} />
+              )}
+            </main>
+          )}
+        </div>
+      </div>
+
+      <footer className="statusbar mono tabular">
+        <div className="statusbar-group">
+          <span className="statusbar-item">
+            <span className="dot dot-green" />
+            Карантин: 0600 (no-exec)
+          </span>
+          <span className="statusbar-item">Песочница: --unshare-net</span>
+          <span className="statusbar-item">Загрузка файлов в облако: выкл</span>
+        </div>
+        <div className="statusbar-group">
+          {snapshot ? (
+            <span>
+              {formatBytes(snapshot.downloadSpeedBps)}/с · {formatBytes(snapshot.downloadedBytes)} / {formatBytes(snapshot.totalSelectedBytes)}
+            </span>
           ) : (
-            <section className="panel">
-              Детальный отчёт по файлам появится после запуска загрузки раздачи в
-              карантин.
-            </section>
-          ))}
-
-        {activeTab === "release" &&
-          (snapshot ? (
-            <ReleaseSummaryPanel
-              snapshot={snapshot}
-              busy={busy}
-              lastRelease={lastRelease}
-              onRelease={handleRelease}
-              onExport={handleExport}
-            />
-          ) : (
-            <section className="panel">
-              Нет проверенных файлов для выдачи в «Загрузки».
-            </section>
-          ))}
-
-        {activeTab === "settings" && settings && (
-          <SettingsView settings={settings} onSave={handleSaveSettings} />
-        )}
-      </main>
+            <span>Ожидание раздачи</span>
+          )}
+        </div>
+      </footer>
     </div>
   );
 }
