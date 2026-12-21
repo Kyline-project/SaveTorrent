@@ -15,8 +15,8 @@
         "title": "SaveTorrent — Карантинный менеджер безопасной загрузки",
         "width": 1340,
         "height": 880,
-        "minWidth": 1024,
-        "minHeight": 700,
+        "minWidth": 760,
+        "minHeight": 560,
         "resizable": true
       }
     ],

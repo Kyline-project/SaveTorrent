@@ -25,7 +25,7 @@ pub const MONITOR_SANDBOX_EVENT: &str = "monitor://sandbox";
 
 pub struct AppState {
     pub config_store: ConfigStore,
-    pub settings: RwLock<AppSettings>,
+    pub settings: Arc<RwLock<AppSettings>>,
     pub monitor: Arc<MonitorLogBus>,
     pub pipeline: Arc<TorrentPipelineManager>,
     pub pending_launch_inputs: RwLock<Vec<String>>,
@@ -83,7 +83,7 @@ impl AppState {
 
         Self {
             config_store,
-            settings: RwLock::new(initial_settings),
+            settings: Arc::new(RwLock::new(initial_settings)),
             monitor,
             pipeline,
             pending_launch_inputs: RwLock::new(launch_inputs),
@@ -294,7 +294,7 @@ pub async fn start_quarantine_download(
     let settings = state.settings.read().clone();
     let emitter_app = app.clone();
     let pipeline_arc = state.pipeline.clone();
-    let settings_for_cb = settings.clone();
+    let settings_arc = state.settings.clone();
     let snap = state
         .pipeline
         .start_quarantine_download(
@@ -304,7 +304,8 @@ pub async fn start_quarantine_download(
             settings,
             move |updated| {
                 let _ = emitter_app.emit(SNAPSHOT_EVENT, &updated);
-                let multi = pipeline_arc.multi_snapshot(&settings_for_cb);
+                let current_settings = settings_arc.read().clone();
+                let multi = pipeline_arc.multi_snapshot(&current_settings);
                 let _ = emitter_app.emit(SESSIONS_EVENT, &multi);
             },
         )
@@ -650,4 +651,38 @@ pub async fn create_torrent(
         ),
     );
     Ok(res)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::torrent::SessionStore;
+    use tempfile::tempdir;
+
+    #[test]
+    fn shared_settings_arc_updates_multi_snapshot_limits_immediately() {
+        let tmp = tempdir().unwrap();
+        let initial = ConfigStore::default_settings();
+        let settings_arc = Arc::new(RwLock::new(initial));
+        let pipeline = TorrentPipelineManager::with_store(
+            default_quarantine_backend(),
+            default_sandbox_backend(),
+            Arc::new(MonitorLogBus::new()),
+            SessionStore::new(tmp.path().join("sessions.json")),
+        );
+
+        let before = pipeline.multi_snapshot(&settings_arc.read());
+        assert!(!before.alt_speed_enabled);
+        assert_eq!(before.effective_limit_kbps, 0);
+
+        {
+            let mut s = settings_arc.write();
+            s.alt_speed_enabled = true;
+            s.alt_download_limit_kbps = 256;
+        }
+
+        let after = pipeline.multi_snapshot(&settings_arc.read());
+        assert!(after.alt_speed_enabled);
+        assert_eq!(after.effective_limit_kbps, 256);
+    }
 }

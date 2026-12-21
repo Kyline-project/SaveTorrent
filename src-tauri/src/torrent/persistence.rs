@@ -21,6 +21,7 @@ pub fn default_categories() -> Vec<String> {
     ]
 }
 
+#[derive(Clone)]
 pub struct SessionStore {
     path: PathBuf,
 }

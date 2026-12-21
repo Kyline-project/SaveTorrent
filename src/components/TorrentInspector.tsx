@@ -436,7 +436,11 @@ export const TorrentInspector: React.FC<TorrentInspectorProps> = ({
                       <td>
                         <span
                           className={`pill ${
-                            p.state === "live" ? "pill-green" : "pill-neutral"
+                            p.state === "live"
+                              ? "pill-green"
+                              : p.state === "connecting" || p.state === "queued"
+                                ? "pill-yellow"
+                                : "pill-neutral"
                           }`}
                         >
                           {p.state}

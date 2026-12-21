@@ -373,7 +373,7 @@ export const EnvironmentMonitor: React.FC<EnvironmentMonitorProps> = ({
             <input
               type="search"
               className="input input-sm"
-              style={{ width: 185 }}
+              style={{ width: "min(185px, 100%)", minWidth: 120 }}
               placeholder="Фильтр по модулю/тексту..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}

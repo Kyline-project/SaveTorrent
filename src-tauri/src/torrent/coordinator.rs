@@ -10,15 +10,16 @@ use crate::os_adapter::{QuarantineBackend, SandboxBackend};
 use crate::quarantine::storage::QuarantineStorageFactory;
 use crate::torrent::persistence::{PersistedState, SessionStore, default_categories};
 use anyhow::{Context, Result, bail};
+use librqbit::dht::DhtPersistenceConfig;
 use librqbit::limits::LimitsConfig;
 use librqbit::storage::StorageFactoryExt;
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ConnectionOptions, DhtSessionConfig,
-    ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions,
+    ListenerMode, ListenerOptions, ManagedTorrent, Session, SessionOptions, TorrentStatsState,
 };
 use parking_lot::RwLock;
 use std::collections::{HashMap, HashSet};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,12 +29,46 @@ use tokio::sync::Mutex as TokioMutex;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+const DHT_BOOTSTRAP_NODES: &[&str] = &[
+    "dht.transmissionbt.com:6881",
+    "dht.libtorrent.org:25401",
+    "router.bittorrent.com:6881",
+    "router.utorrent.com:6881",
+];
+
+const PUBLIC_FALLBACK_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+];
+
+fn extra_public_trackers_for(
+    is_private: bool,
+    existing_trackers: &[String],
+    settings: &AppSettings,
+) -> Vec<String> {
+    if is_private || !settings.enable_dht {
+        return Vec::new();
+    }
+    PUBLIC_FALLBACK_TRACKERS
+        .iter()
+        .filter(|cand| {
+            !existing_trackers
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(cand))
+        })
+        .map(|s| (*s).to_string())
+        .collect()
+}
+
 #[derive(Clone)]
 pub enum PrecheckPayload {
     TorrentBytes(Vec<u8>),
     MagnetUrl {
         magnet: String,
         torrent_bytes: Option<Vec<u8>>,
+        seen_peers: Vec<SocketAddr>,
     },
 }
 
@@ -117,19 +152,34 @@ fn build_session_options(
     per_torrent_limit_kbps: u64,
 ) -> SessionOptions {
     let dht = if settings.enable_dht {
+        let dht_cache_path = settings
+            .quarantine_dir
+            .parent()
+            .unwrap_or(&settings.quarantine_dir)
+            .join("dht.json");
         Some(DhtSessionConfig {
-            persistence: None,
+            bootstrap_addrs: Some(
+                DHT_BOOTSTRAP_NODES
+                    .iter()
+                    .map(|s| (*s).to_string())
+                    .collect(),
+            ),
+            persistence: Some(DhtPersistenceConfig {
+                dump_interval: Some(Duration::from_secs(30)),
+                config_filename: Some(dht_cache_path),
+            }),
             ..Default::default()
         })
     } else {
         None
     };
 
-    let listen = if settings.listen_port > 0 || settings.enable_upnp {
+    let listen = if settings.proxy_url.is_none() {
         Some(ListenerOptions {
-            mode: ListenerMode::TcpOnly,
+            mode: ListenerMode::TcpAndUtp,
             listen_addr: (Ipv4Addr::UNSPECIFIED, settings.listen_port).into(),
             enable_upnp_port_forwarding: settings.enable_upnp,
+            ipv4_only: true,
             ..Default::default()
         })
     } else {
@@ -526,6 +576,106 @@ impl QueueStateMachine {
     }
 }
 
+fn persist_sessions_state(
+    sessions: &Arc<RwLock<HashMap<String, Arc<RwLock<QueueStateMachine>>>>>,
+    active_session_id: &Arc<RwLock<Option<String>>>,
+    categories: &Arc<RwLock<Vec<String>>>,
+    store: &SessionStore,
+) {
+    let mut snaps: Vec<DownloadSessionSnapshot> = sessions
+        .read()
+        .values()
+        .map(|arc| arc.read().snapshot.clone())
+        .collect();
+    snaps.sort_by_key(|s| s.queue_position);
+    let state = PersistedState {
+        sessions: snaps,
+        active_session_id: active_session_id.read().clone(),
+        categories: categories.read().clone(),
+    };
+    let _ = store.save(&state);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_verdict_and_notify<F>(
+    sm_arc: &Arc<RwLock<QueueStateMachine>>,
+    fid: usize,
+    stage1_report: Stage1Report,
+    sessions: &Arc<RwLock<HashMap<String, Arc<RwLock<QueueStateMachine>>>>>,
+    active_session_id: &Arc<RwLock<Option<String>>>,
+    categories: &Arc<RwLock<Vec<String>>>,
+    store: &SessionStore,
+    on_update: &F,
+) -> Option<(SessionPhase, Vec<usize>)>
+where
+    F: Fn(DownloadSessionSnapshot),
+{
+    let outcome = {
+        let mut sm = sm_arc.write();
+        if matches!(
+            sm.snapshot.phase,
+            SessionPhase::Aborted | SessionPhase::Released | SessionPhase::Error
+        ) {
+            None
+        } else {
+            let was_user_paused = sm.snapshot.phase == SessionPhase::PausedByUser;
+            sm.apply_stage1_verdict(fid, stage1_report);
+            if was_user_paused && sm.snapshot.phase == SessionPhase::Downloading {
+                sm.snapshot.phase = SessionPhase::PausedByUser;
+                sm.snapshot.download_speed_bps = 0;
+            }
+            Some((
+                sm.snapshot.phase,
+                sm.active_only_files_set(),
+                sm.snapshot.clone(),
+            ))
+        }
+    };
+
+    let (phase, next_set, snap) = outcome?;
+    if matches!(
+        phase,
+        SessionPhase::AwaitingRelease | SessionPhase::PausedOnThreat | SessionPhase::Error
+    ) {
+        persist_sessions_state(sessions, active_session_id, categories, store);
+    }
+    on_update(snap);
+    Some((phase, next_set))
+}
+
+fn apply_stage1_error_and_notify<F>(
+    sm_arc: &Arc<RwLock<QueueStateMachine>>,
+    err_message: String,
+    sessions: &Arc<RwLock<HashMap<String, Arc<RwLock<QueueStateMachine>>>>>,
+    active_session_id: &Arc<RwLock<Option<String>>>,
+    categories: &Arc<RwLock<Vec<String>>>,
+    store: &SessionStore,
+    on_update: &F,
+) where
+    F: Fn(DownloadSessionSnapshot),
+{
+    let snap_opt = {
+        let mut sm = sm_arc.write();
+        if matches!(
+            sm.snapshot.phase,
+            SessionPhase::Aborted | SessionPhase::Released | SessionPhase::Error
+        ) {
+            None
+        } else {
+            sm.snapshot.phase = SessionPhase::Error;
+            sm.snapshot.download_speed_bps = 0;
+            sm.snapshot.eta_seconds = None;
+            sm.snapshot.error_message = Some(err_message);
+            Some(sm.snapshot.clone())
+        }
+    };
+
+    if let Some(snap) = snap_opt {
+        persist_sessions_state(sessions, active_session_id, categories, store);
+        on_update(snap);
+    }
+}
+
 struct LiveRuntime {
     session: Arc<Session>,
     handle: Arc<ManagedTorrent>,
@@ -691,19 +841,12 @@ impl TorrentPipelineManager {
     }
 
     pub fn persist(&self) {
-        let mut snaps: Vec<DownloadSessionSnapshot> = self
-            .sessions
-            .read()
-            .values()
-            .map(|arc| arc.read().snapshot.clone())
-            .collect();
-        snaps.sort_by_key(|s| s.queue_position);
-        let state = PersistedState {
-            sessions: snaps,
-            active_session_id: self.active_session_id.read().clone(),
-            categories: self.categories.read().clone(),
-        };
-        let _ = self.store.save(&state);
+        persist_sessions_state(
+            &self.sessions,
+            &self.active_session_id,
+            &self.categories,
+            &self.store,
+        );
     }
 
     pub fn snapshot(&self) -> Option<DownloadSessionSnapshot> {
@@ -1002,6 +1145,23 @@ impl TorrentPipelineManager {
             "Запрос метаданных по magnet-ссылке в изолированной list_only-сессии (без записи файлов)",
         );
 
+        let magnet_trackers = parse_magnet_trackers(trimmed);
+        let magnet_for_resolve = if settings.enable_dht {
+            let extra = extra_public_trackers_for(false, &magnet_trackers, settings);
+            if extra.is_empty() {
+                trimmed.to_string()
+            } else {
+                let mut m = trimmed.to_string();
+                for tr in extra {
+                    m.push_str("&tr=");
+                    m.push_str(&tr);
+                }
+                m
+            }
+        } else {
+            trimmed.to_string()
+        };
+
         let meta_tmp = tempdir().context("failed to create isolated metadata temp dir")?;
         let sess = Session::new_with_opts(
             meta_tmp.path().to_path_buf(),
@@ -1013,7 +1173,7 @@ impl TorrentPipelineManager {
         let add_res = tokio::time::timeout(
             Duration::from_secs(60),
             sess.add_torrent(
-                AddTorrent::from_url(trimmed),
+                AddTorrent::from_url(&magnet_for_resolve),
                 Some(AddTorrentOptions {
                     list_only: true,
                     paused: true,
@@ -1033,7 +1193,6 @@ impl TorrentPipelineManager {
 
         let token = Uuid::new_v4().to_string();
         let info_hash = list_only.info_hash.as_string();
-        let magnet_trackers = parse_magnet_trackers(trimmed);
         let report = analyze_torrent_info(
             list_only.info.info(),
             info_hash,
@@ -1042,6 +1201,7 @@ impl TorrentPipelineManager {
         );
         self.log_precheck_report("magnet", &report);
         let torrent_bytes = Some(list_only.torrent_bytes.to_vec());
+        let seen_peers = list_only.seen_peers;
 
         self.precheck_cache.write().insert(
             token,
@@ -1050,6 +1210,7 @@ impl TorrentPipelineManager {
                 PrecheckPayload::MagnetUrl {
                     magnet: trimmed.to_string(),
                     torrent_bytes,
+                    seen_peers,
                 },
             ),
         );
@@ -1107,6 +1268,21 @@ impl TorrentPipelineManager {
             }
         }
 
+        let extra_trackers =
+            extra_public_trackers_for(precheck.is_private, &precheck.trackers, &settings);
+        if !extra_trackers.is_empty() {
+            let mut tier = sm.snapshot.trackers.len();
+            for url in &extra_trackers {
+                sm.snapshot.trackers.push(TrackerEntry {
+                    url: url.clone(),
+                    tier,
+                    status: "Резервный".to_string(),
+                    message: "Публичный UDP-трекер (резерв при сбое HTTP)".to_string(),
+                });
+                tier += 1;
+            }
+        }
+
         let initial_only_files = sm.active_only_files_set();
         let initial_snapshot = sm.snapshot.clone();
         let sm_arc = Arc::new(RwLock::new(sm));
@@ -1125,20 +1301,29 @@ impl TorrentPipelineManager {
         let storage_factory =
             QuarantineStorageFactory::new(self.quarantine.clone(), session_dir.clone()).boxed();
 
+        let has_active_runtime = !self.runtimes.lock().await.is_empty();
+        let mut session_settings = settings.clone();
+        if has_active_runtime && session_settings.listen_port > 0 {
+            session_settings.listen_port = 0;
+        }
+
         let rqbit_session = Session::new_with_opts(
             session_dir.clone(),
-            build_session_options(&settings, Some(storage_factory), 0),
+            build_session_options(&session_settings, Some(storage_factory), 0),
         )
         .await
         .context("Не удалось создать карантинную сессию BitTorrent")?;
 
-        let add_source = match payload {
-            PrecheckPayload::TorrentBytes(bytes) => AddTorrent::from_bytes(bytes),
+        let (add_source, initial_peers) = match payload {
+            PrecheckPayload::TorrentBytes(bytes) => (AddTorrent::from_bytes(bytes), Vec::new()),
             PrecheckPayload::MagnetUrl {
                 torrent_bytes: Some(bytes),
+                seen_peers,
                 ..
-            } => AddTorrent::from_bytes(bytes),
-            PrecheckPayload::MagnetUrl { magnet, .. } => AddTorrent::from_url(magnet),
+            } => (AddTorrent::from_bytes(bytes), seen_peers),
+            PrecheckPayload::MagnetUrl {
+                magnet, seen_peers, ..
+            } => (AddTorrent::from_url(magnet), seen_peers),
         };
 
         let resp = rqbit_session
@@ -1147,6 +1332,8 @@ impl TorrentPipelineManager {
                 Some(AddTorrentOptions {
                     only_files: Some(initial_only_files),
                     overwrite: true,
+                    trackers: (!extra_trackers.is_empty()).then_some(extra_trackers),
+                    initial_peers: (!initial_peers.is_empty()).then_some(initial_peers),
                     ..Default::default()
                 }),
             )
@@ -1172,23 +1359,214 @@ impl TorrentPipelineManager {
         let q_arc = self.quarantine.clone();
         let mon_arc = self.monitor.clone();
         let sid_loop = session_id.clone();
+        let torrent_name_loop = precheck.torrent_name.clone();
+        let sessions_arc = self.sessions.clone();
+        let active_arc = self.active_session_id.clone();
+        let categories_arc = self.categories.clone();
+        let store_clone = self.store.clone();
         let on_update = Arc::new(on_update);
 
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(350));
+            let mut last_engine_state: Option<&'static str> = None;
+            let mut last_engine_error: Option<String> = None;
+            let mut live_started_at: Option<std::time::Instant> = None;
+            let mut logged_dht_ready = false;
+            let mut last_logged_seen: u32 = 0;
+            let mut logged_first_live_peer = false;
+            let mut logged_first_bytes = false;
+            let mut logged_no_peers_warn = false;
+            let mut logged_no_live_warn = false;
             loop {
                 tokio::select! {
                     _ = cancel.cancelled() => break,
                     _ = ticker.tick() => {
                         let stats = handle.stats();
+
+                        let (state_key, state_level, state_label) = match stats.state {
+                            TorrentStatsState::Initializing { paused: true } => (
+                                "initializing_paused",
+                                MonitorLogLevel::Info,
+                                "инициализация (на паузе)",
+                            ),
+                            TorrentStatsState::Initializing { paused: false } => (
+                                "initializing",
+                                MonitorLogLevel::Info,
+                                "инициализация метаданных и проверки файлов",
+                            ),
+                            TorrentStatsState::Live => (
+                                "live",
+                                MonitorLogLevel::Ok,
+                                "активна (Live — загрузка из сети пиров)",
+                            ),
+                            TorrentStatsState::Paused => (
+                                "paused",
+                                MonitorLogLevel::Info,
+                                "приостановлена (Paused)",
+                            ),
+                            TorrentStatsState::Error => (
+                                "error",
+                                MonitorLogLevel::Threat,
+                                "ошибка движка (Error)",
+                            ),
+                        };
+                        if last_engine_state != Some(state_key) {
+                            last_engine_state = Some(state_key);
+                            mon_arc.log(
+                                PipelineStage::Stage1,
+                                "engine:state",
+                                state_level,
+                                Some(&sid_loop),
+                                Some(&torrent_name_loop),
+                                format!("Состояние движка librqbit: {state_label}"),
+                            );
+                        }
+                        if let Some(ref err_msg) = stats.error
+                            && last_engine_error.as_deref() != Some(err_msg.as_str())
+                        {
+                            last_engine_error = Some(err_msg.clone());
+                            mon_arc.log(
+                                PipelineStage::Stage1,
+                                "engine:error",
+                                MonitorLogLevel::Threat,
+                                Some(&sid_loop),
+                                Some(&torrent_name_loop),
+                                format!("Ошибка движка librqbit: {err_msg}"),
+                            );
+                        }
+                        if matches!(stats.state, TorrentStatsState::Error) {
+                            let msg = format!(
+                                "Ошибка движка BitTorrent: {}",
+                                stats.error.as_deref().unwrap_or("неизвестная ошибка")
+                            );
+                            apply_stage1_error_and_notify(
+                                &sm_arc,
+                                msg,
+                                &sessions_arc,
+                                &active_arc,
+                                &categories_arc,
+                                &store_clone,
+                                on_update.as_ref(),
+                            );
+                            break;
+                        }
+
                         let speed_bps = stats
                             .live
                             .as_ref()
-                            .map(|l| (l.download_speed.mbps * 1_000_000.0 / 8.0) as u64)
+                            .map(|l| l.download_speed.as_bytes())
                             .unwrap_or(0);
 
+                        if matches!(stats.state, TorrentStatsState::Live) {
+                            let started = live_started_at.get_or_insert_with(std::time::Instant::now);
+                            let dht_nodes = rqbit_session
+                                .get_dht()
+                                .map(|d| d.stats().routing_table_size)
+                                .unwrap_or(0);
+                            if !logged_dht_ready && dht_nodes > 0 {
+                                logged_dht_ready = true;
+                                mon_arc.log(
+                                    PipelineStage::Stage1,
+                                    "engine:dht",
+                                    MonitorLogLevel::Info,
+                                    Some(&sid_loop),
+                                    Some(&torrent_name_loop),
+                                    format!(
+                                        "DHT подключён: узлов в таблице маршрутизации = {dht_nodes}"
+                                    ),
+                                );
+                            }
+                            if let Some(ref l) = stats.live {
+                                let ps = &l.snapshot.peer_stats;
+                                let fetched = l.snapshot.fetched_bytes;
+                                if ps.seen > 0
+                                    && (last_logged_seen == 0
+                                        || ps.seen >= last_logged_seen.saturating_add(15))
+                                {
+                                    last_logged_seen = ps.seen;
+                                    mon_arc.log(
+                                        PipelineStage::Stage1,
+                                        "engine:peers",
+                                        MonitorLogLevel::Info,
+                                        Some(&sid_loop),
+                                        Some(&torrent_name_loop),
+                                        format!(
+                                            "Обнаружены пиры: всего={}, live={} (TCP={}, uTP={}, сиды={}), подключаются={}, в очереди={}",
+                                            ps.seen,
+                                            ps.live,
+                                            ps.live_tcp,
+                                            ps.live_utp,
+                                            ps.live_seeders,
+                                            ps.connecting,
+                                            ps.queued
+                                        ),
+                                    );
+                                }
+                                if !logged_first_live_peer && ps.live > 0 {
+                                    logged_first_live_peer = true;
+                                    mon_arc.log(
+                                        PipelineStage::Stage1,
+                                        "engine:peers",
+                                        MonitorLogLevel::Ok,
+                                        Some(&sid_loop),
+                                        Some(&torrent_name_loop),
+                                        format!(
+                                            "Подключено к пирам: {} (TCP={}, uTP={}, сиды={})",
+                                            ps.live, ps.live_tcp, ps.live_utp, ps.live_seeders
+                                        ),
+                                    );
+                                }
+                                if !logged_first_bytes && fetched > 0 {
+                                    logged_first_bytes = true;
+                                    mon_arc.log(
+                                        PipelineStage::Stage1,
+                                        "engine:traffic",
+                                        MonitorLogLevel::Ok,
+                                        Some(&sid_loop),
+                                        Some(&torrent_name_loop),
+                                        format!(
+                                            "Начат приём трафика от пиров: получено {fetched} Б (скорость {speed_bps} Б/с)"
+                                        ),
+                                    );
+                                }
+                                if started.elapsed() >= Duration::from_secs(15) {
+                                    if !logged_no_peers_warn && ps.seen == 0 {
+                                        logged_no_peers_warn = true;
+                                        mon_arc.log(
+                                            PipelineStage::Stage1,
+                                            "engine:peers",
+                                            MonitorLogLevel::Warn,
+                                            Some(&sid_loop),
+                                            Some(&torrent_name_loop),
+                                            format!(
+                                                "За 15 с пиры не найдены (DHT-узлов: {dht_nodes}). Проверьте трекеры, доступность UDP/DHT или настройте SOCKS5-прокси."
+                                            ),
+                                        );
+                                    } else if !logged_no_live_warn
+                                        && ps.seen > 0
+                                        && ps.live == 0
+                                    {
+                                        logged_no_live_warn = true;
+                                        mon_arc.log(
+                                            PipelineStage::Stage1,
+                                            "engine:peers",
+                                            MonitorLogLevel::Warn,
+                                            Some(&sid_loop),
+                                            Some(&torrent_name_loop),
+                                            format!(
+                                                "Найдено {} пир(ов), но активных подключений нет (connecting={}, dead={}). Возможны ограничения сети или отсутствие активных сидов.",
+                                                ps.seen, ps.connecting, ps.dead
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
                         let (peers_list, peers_conn, peers_tot) = if let Some(live) = handle.live() {
-                            let snap = live.per_peer_stats_snapshot(Default::default());
+                            let all_filter = serde_json::from_str(r#"{"state":"all"}"#)
+                                .unwrap_or_default();
+                            let snap = live.per_peer_stats_snapshot(all_filter);
                             let mut list: Vec<PeerEntry> = snap
                                 .peers
                                 .into_iter()
@@ -1199,54 +1577,80 @@ impl TorrentPipelineManager {
                                     conn_kind: ps
                                         .conn_kind
                                         .map(|k| format!("{k:?}"))
-                                        .unwrap_or_else(|| "TCP".to_string()),
+                                        .unwrap_or_else(|| "—".to_string()),
                                     downloaded_bytes: ps.counters.fetched_bytes,
                                 })
                                 .collect();
-                            list.sort_by(|a, b| b.downloaded_bytes.cmp(&a.downloaded_bytes));
-                            let connected = list.iter().filter(|p| p.state == "live").count();
-                            let total = list.len();
+                            list.sort_by(|a, b| {
+                                let prio = |st: &str| match st {
+                                    "live" => 0u8,
+                                    "connecting" => 1,
+                                    "queued" => 2,
+                                    "dead" => 3,
+                                    _ => 4,
+                                };
+                                prio(&a.state)
+                                    .cmp(&prio(&b.state))
+                                    .then_with(|| b.downloaded_bytes.cmp(&a.downloaded_bytes))
+                            });
+                            let (connected, total) = if let Some(l) = stats.live.as_ref() {
+                                let ps = &l.snapshot.peer_stats;
+                                (ps.live as usize, (ps.seen as usize).max(list.len()))
+                            } else {
+                                (
+                                    list.iter().filter(|p| p.state == "live").count(),
+                                    list.len(),
+                                )
+                            };
                             list.truncate(120);
                             (list, connected, total)
                         } else {
                             (Vec::new(), 0, 0)
                         };
 
-                        let ready_to_scan = {
+                        let tick_outcome = {
                             let mut sm = sm_arc.write();
                             if matches!(
                                 sm.snapshot.phase,
-                                SessionPhase::Aborted | SessionPhase::Released | SessionPhase::Error
+                                SessionPhase::Aborted
+                                    | SessionPhase::Released
+                                    | SessionPhase::Error
+                                    | SessionPhase::AwaitingRelease
                             ) {
-                                break;
-                            }
-                            sm.update_progress(&stats.file_progress, speed_bps);
-                            sm.update_peers(peers_list, peers_conn, peers_tot);
+                                None
+                            } else {
+                                sm.update_progress(&stats.file_progress, speed_bps);
+                                sm.update_peers(peers_list, peers_conn, peers_tot);
 
-                            let mut finished_file = None;
-                            if sm.snapshot.phase == SessionPhase::Downloading
-                                && !stats.file_progress.is_empty()
-                                && let Some(active_id) = sm.snapshot.active_file_id
-                                && let Some(f) = sm.snapshot.files.iter().find(|f| f.file_id == active_id)
-                            {
-                                let have = stats.file_progress.get(active_id).copied().unwrap_or(0);
-                                if have >= f.size_bytes {
-                                    let raw_name = sm
-                                        .raw_paths
-                                        .get(&active_id)
-                                        .cloned()
-                                        .unwrap_or_else(|| f.display_name.clone());
-                                    let blob_path = q_arc.blob_path(&sm.quarantine_session_dir, active_id);
-                                    if f.size_bytes == 0 && !blob_path.exists() {
-                                        let _ = q_arc.allocate_file_blob(&sm.quarantine_session_dir, active_id, 0);
+                                let mut finished_file = None;
+                                if sm.snapshot.phase == SessionPhase::Downloading
+                                    && !stats.file_progress.is_empty()
+                                    && let Some(active_id) = sm.snapshot.active_file_id
+                                    && let Some(f) = sm.snapshot.files.iter().find(|f| f.file_id == active_id)
+                                {
+                                    let have = stats.file_progress.get(active_id).copied().unwrap_or(0);
+                                    if have >= f.size_bytes {
+                                        let raw_name = sm
+                                            .raw_paths
+                                            .get(&active_id)
+                                            .cloned()
+                                            .unwrap_or_else(|| f.display_name.clone());
+                                        let blob_path = q_arc.blob_path(&sm.quarantine_session_dir, active_id);
+                                        if f.size_bytes == 0 && !blob_path.exists() {
+                                            let _ = q_arc.allocate_file_blob(&sm.quarantine_session_dir, active_id, 0);
+                                        }
+                                        sm.mark_scanning(active_id);
+                                        finished_file = Some((active_id, blob_path, raw_name));
                                     }
-                                    sm.mark_scanning(active_id);
-                                    finished_file = Some((active_id, blob_path, raw_name));
                                 }
+                                Some((sm.snapshot.clone(), finished_file))
                             }
-                            on_update(sm.snapshot.clone());
-                            finished_file
                         };
+
+                        let Some((tick_snap, ready_to_scan)) = tick_outcome else {
+                            break;
+                        };
+                        on_update(tick_snap);
 
                         if let Some((fid, blob_path, raw_name)) = ready_to_scan {
                             mon_arc.log(
@@ -1267,29 +1671,16 @@ impl TorrentPipelineManager {
                             .await
                             {
                                 Ok(stage1_report) => {
-                                    let verdict_outcome = {
-                                        let mut sm = sm_arc.write();
-                                        if matches!(
-                                            sm.snapshot.phase,
-                                            SessionPhase::Aborted
-                                                | SessionPhase::Released
-                                                | SessionPhase::Error
-                                        ) {
-                                            None
-                                        } else {
-                                            let was_user_paused =
-                                                sm.snapshot.phase == SessionPhase::PausedByUser;
-                                            sm.apply_stage1_verdict(fid, stage1_report);
-                                            if was_user_paused
-                                                && sm.snapshot.phase == SessionPhase::Downloading
-                                            {
-                                                sm.snapshot.phase = SessionPhase::PausedByUser;
-                                                sm.snapshot.download_speed_bps = 0;
-                                            }
-                                            on_update(sm.snapshot.clone());
-                                            Some((sm.snapshot.phase, sm.active_only_files_set()))
-                                        }
-                                    };
+                                    let verdict_outcome = apply_verdict_and_notify(
+                                        &sm_arc,
+                                        fid,
+                                        stage1_report,
+                                        &sessions_arc,
+                                        &active_arc,
+                                        &categories_arc,
+                                        &store_clone,
+                                        on_update.as_ref(),
+                                    );
 
                                     let Some((phase, next_set)) = verdict_outcome else {
                                         break;
@@ -1317,6 +1708,7 @@ impl TorrentPipelineManager {
                                                 "Все выбранные файлы проверены в карантине — раздача готова к выдаче (Этап 3)",
                                             );
                                             let _ = rqbit_session.pause(&handle).await;
+                                            break;
                                         }
                                         SessionPhase::PausedByUser => {
                                             let _ = rqbit_session.pause(&handle).await;
@@ -1332,22 +1724,24 @@ impl TorrentPipelineManager {
                                     }
                                 }
                                 Err(err) => {
+                                    let msg = format!("Ошибка конвейера проверки файла #{fid}: {err}");
                                     mon_arc.log(
                                         PipelineStage::Stage1,
                                         "stage1:error",
                                         MonitorLogLevel::Threat,
                                         Some(&sid_loop),
                                         Some(&raw_name),
-                                        format!("Ошибка конвейера проверки файла #{fid}: {err}"),
+                                        msg.clone(),
                                     );
-                                    {
-                                        let mut sm = sm_arc.write();
-                                        sm.snapshot.phase = SessionPhase::Error;
-                                        sm.snapshot.error_message = Some(format!(
-                                            "Ошибка конвейера проверки файла #{fid}: {err}"
-                                        ));
-                                        on_update(sm.snapshot.clone());
-                                    }
+                                    apply_stage1_error_and_notify(
+                                        &sm_arc,
+                                        msg,
+                                        &sessions_arc,
+                                        &active_arc,
+                                        &categories_arc,
+                                        &store_clone,
+                                        on_update.as_ref(),
+                                    );
                                     let _ = rqbit_session.pause(&handle).await;
                                     break;
                                 }
@@ -1390,28 +1784,29 @@ impl TorrentPipelineManager {
             return Ok(snap);
         }
 
-        let (phase, only_set, snap) = {
+        let (prompt_name, phase, only_set, snap) = {
             let mut sm = sm_arc.write();
             let prompt_name = sm.snapshot.threat_prompt.as_ref().map(|p| p.file_name.clone());
             let _ = sm.apply_threat_decision(action, self.quarantine.as_ref())?;
-            self.monitor.log(
-                PipelineStage::Stage1,
-                "threat:decision",
-                match action {
-                    ThreatDecisionAction::AbortAndPurge => MonitorLogLevel::Warn,
-                    ThreatDecisionAction::ExcludeFileAndContinue => MonitorLogLevel::Ok,
-                    ThreatDecisionAction::SendToSandbox => MonitorLogLevel::Info,
-                },
-                Some(&sid),
-                prompt_name.as_deref(),
-                format!("Решение по угрозе: {action:?} -> фаза {:?}", sm.snapshot.phase),
-            );
             (
+                prompt_name,
                 sm.snapshot.phase,
                 sm.active_only_files_set(),
                 sm.snapshot.clone(),
             )
         };
+        self.monitor.log(
+            PipelineStage::Stage1,
+            "threat:decision",
+            match action {
+                ThreatDecisionAction::AbortAndPurge => MonitorLogLevel::Warn,
+                ThreatDecisionAction::ExcludeFileAndContinue => MonitorLogLevel::Ok,
+                ThreatDecisionAction::SendToSandbox => MonitorLogLevel::Info,
+            },
+            Some(&sid),
+            prompt_name.as_deref(),
+            format!("Решение по угрозе: {action:?} -> фаза {phase:?}"),
+        );
 
         match phase {
             SessionPhase::Aborted => {
@@ -1851,5 +2246,275 @@ mod tests {
             effective_download_limit_bps(&settings, 128).map(|n| n.get()),
             Some(128 * 1024)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tick_loop_on_update_calling_multi_snapshot_does_not_deadlock() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let tmp = tempdir().unwrap();
+        let src_file = tmp.path().join("sample.txt");
+        std::fs::write(&src_file, vec![b'A'; 64]).unwrap();
+        let torrent_path = tmp.path().join("sample.torrent");
+
+        crate::torrent::creator::create_torrent_file(crate::models::CreateTorrentRequest {
+            source_path: src_file.to_string_lossy().into_owned(),
+            output_path: torrent_path.to_string_lossy().into_owned(),
+            name: Some("DeadlockRegression".to_string()),
+            trackers: vec![],
+            piece_length_kb: Some(16),
+        })
+        .await
+        .unwrap();
+
+        let mut settings = crate::config::ConfigStore::default_settings();
+        settings.quarantine_dir = tmp.path().join("quarantine");
+        settings.downloads_dir = tmp.path().join("downloads");
+        settings.enable_dht = false;
+        settings.enable_lsd = false;
+        settings.enable_upnp = false;
+        settings.listen_port = 0;
+        settings.enable_hash_reputation = false;
+        settings.proxy_url = None;
+
+        let monitor = Arc::new(MonitorLogBus::new());
+        let manager = Arc::new(TorrentPipelineManager::with_store(
+            crate::quarantine::default_quarantine_backend(),
+            crate::sandbox::default_sandbox_backend(),
+            monitor.clone(),
+            SessionStore::new(tmp.path().join("sessions.json")),
+        ));
+
+        let precheck = manager.precheck_torrent_file(&torrent_path).unwrap();
+        let tick_count = Arc::new(AtomicUsize::new(0));
+        let notify = Arc::new(Notify::new());
+
+        let mgr_cb = manager.clone();
+        let settings_cb = settings.clone();
+        let count_cb = tick_count.clone();
+        let notify_cb = notify.clone();
+
+        let snap = manager
+            .start_quarantine_download(
+                &precheck.precheck_token,
+                vec![0],
+                None,
+                settings.clone(),
+                move |_snap| {
+                    let multi = mgr_cb.multi_snapshot(&settings_cb);
+                    assert_eq!(multi.sessions.len(), 1);
+                    if count_cb.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+                        notify_cb.notify_one();
+                    }
+                },
+            )
+            .await
+            .unwrap();
+        let sid = snap.session_id;
+
+        tokio::time::timeout(Duration::from_secs(4), notify.notified())
+            .await
+            .expect("on_update calling multi_snapshot deadlocked!");
+
+        let pause_res =
+            tokio::time::timeout(Duration::from_secs(2), manager.set_user_paused_for(Some(&sid), true))
+                .await;
+        assert!(matches!(pause_res, Ok(Ok(_))), "pause should not deadlock: {pause_res:?}");
+
+        let abort_res = tokio::time::timeout(
+            Duration::from_secs(2),
+            manager.emergency_abort_and_purge_for(Some(&sid)),
+        )
+        .await;
+        assert!(matches!(abort_res, Ok(Ok(_))), "abort should not deadlock: {abort_res:?}");
+
+        manager.shutdown_all_runtimes().await;
+
+        let logs = monitor.snapshot().logs;
+        assert!(
+            logs.iter().any(|l| l.substage == "engine:state"),
+            "expected engine:state transition log entry, got: {logs:?}"
+        );
+    }
+
+    #[test]
+    fn stage1_verdict_and_error_callbacks_do_not_deadlock_and_persist_phase_transitions() {
+        let tmp = tempdir().unwrap();
+        let store = SessionStore::new(tmp.path().join("sessions.json"));
+        let settings = crate::config::ConfigStore::default_settings();
+        let q_backend = Arc::new(LinuxQuarantineBackend::new());
+        let monitor = Arc::new(MonitorLogBus::new());
+        let manager = Arc::new(TorrentPipelineManager::with_store(
+            q_backend.clone(),
+            crate::sandbox::default_sandbox_backend(),
+            monitor,
+            store.clone(),
+        ));
+
+        let precheck = PrecheckReport {
+            precheck_token: "t-cb".to_string(),
+            torrent_name: "PersistPack".to_string(),
+            info_hash: "c".repeat(40),
+            total_size_bytes: 100,
+            piece_length: 16384,
+            trackers_count: 0,
+            trackers: vec![],
+            is_private: false,
+            tracker_warning: None,
+            files: vec![analyze_file_entry(0, "file.bin", 100, false)],
+        };
+
+        let insert_session = |sid: &str| {
+            let sess_dir = q_backend.create_session(tmp.path(), sid).unwrap();
+            let sm = QueueStateMachine::from_precheck(sid.to_string(), &precheck, &[0], sess_dir)
+                .unwrap();
+            let sm_arc = Arc::new(RwLock::new(sm));
+            manager.sessions.write().insert(sid.to_string(), sm_arc.clone());
+            *manager.active_session_id.write() = Some(sid.to_string());
+            sm_arc
+        };
+
+        let mgr_cb = manager.clone();
+        let settings_cb = settings.clone();
+        let on_update = move |_snap: DownloadSessionSnapshot| {
+            let multi = mgr_cb.multi_snapshot(&settings_cb);
+            assert!(!multi.sessions.is_empty());
+        };
+
+        // 1. Red verdict -> PausedOnThreat persisted
+        let sm_red = insert_session("s-red");
+        let res_red = apply_verdict_and_notify(
+            &sm_red,
+            0,
+            dummy_stage1(SecurityStatus::Red, "Malware"),
+            &manager.sessions,
+            &manager.active_session_id,
+            &manager.categories,
+            &store,
+            &on_update,
+        );
+        assert_eq!(res_red.unwrap().0, SessionPhase::PausedOnThreat);
+        let persisted = store.load_or_default();
+        assert_eq!(
+            persisted
+                .sessions
+                .iter()
+                .find(|s| s.session_id == "s-red")
+                .unwrap()
+                .phase,
+            SessionPhase::PausedOnThreat
+        );
+
+        // 2. Green verdict on single-file session -> AwaitingRelease persisted
+        let sm_green = insert_session("s-green");
+        let res_green = apply_verdict_and_notify(
+            &sm_green,
+            0,
+            dummy_stage1(SecurityStatus::Green, "Clean"),
+            &manager.sessions,
+            &manager.active_session_id,
+            &manager.categories,
+            &store,
+            &on_update,
+        );
+        assert_eq!(res_green.unwrap().0, SessionPhase::AwaitingRelease);
+        let persisted = store.load_or_default();
+        assert_eq!(
+            persisted
+                .sessions
+                .iter()
+                .find(|s| s.session_id == "s-green")
+                .unwrap()
+                .phase,
+            SessionPhase::AwaitingRelease
+        );
+
+        // 3. Stage 1 error -> Error + message persisted
+        let sm_err = insert_session("s-err");
+        apply_stage1_error_and_notify(
+            &sm_err,
+            "Boom".to_string(),
+            &manager.sessions,
+            &manager.active_session_id,
+            &manager.categories,
+            &store,
+            &on_update,
+        );
+        let persisted = store.load_or_default();
+        let err_snap = persisted
+            .sessions
+            .iter()
+            .find(|s| s.session_id == "s-err")
+            .unwrap();
+        assert_eq!(err_snap.phase, SessionPhase::Error);
+        assert_eq!(err_snap.error_message.as_deref(), Some("Boom"));
+    }
+
+    #[test]
+    fn public_fallback_trackers_respect_private_flag_and_offline_mode() {
+        let mut settings = crate::config::ConfigStore::default_settings();
+        settings.enable_dht = true;
+        assert!(extra_public_trackers_for(true, &[], &settings).is_empty());
+
+        settings.enable_dht = false;
+        assert!(extra_public_trackers_for(false, &[], &settings).is_empty());
+
+        settings.enable_dht = true;
+        let existing = vec!["UDP://TRACKER.OPENTRACKR.ORG:1337/ANNOUNCE".to_string()];
+        let extra = extra_public_trackers_for(false, &existing, &settings);
+        assert_eq!(extra.len(), PUBLIC_FALLBACK_TRACKERS.len() - 1);
+        assert!(
+            !extra
+                .iter()
+                .any(|u| u.eq_ignore_ascii_case("udp://tracker.opentrackr.org:1337/announce"))
+        );
+    }
+
+    #[test]
+    fn session_options_enable_tcp_and_utp_and_dht_persistence_when_direct() {
+        let mut settings = crate::config::ConfigStore::default_settings();
+        settings.proxy_url = None;
+        settings.enable_dht = true;
+        settings.listen_port = 0;
+
+        let opts = build_session_options(&settings, None, 0);
+        let listen = opts.listen.expect("direct mode must enable TCP+uTP listener");
+        assert!(matches!(listen.mode, ListenerMode::TcpAndUtp));
+        assert!(listen.ipv4_only);
+
+        let dht = opts.dht.expect("DHT enabled");
+        assert_eq!(dht.bootstrap_addrs.as_ref().unwrap().len(), 4);
+        assert!(dht.persistence.is_some());
+
+        settings.proxy_url = Some("socks5://127.0.0.1:9050".to_string());
+        let proxied_opts = build_session_options(&settings, None, 0);
+        assert!(
+            proxied_opts.listen.is_none(),
+            "SOCKS5 proxy mode must not expose an unproxied listener"
+        );
+    }
+
+    #[tokio::test]
+    async fn tcp_and_utp_session_binds_ephemeral_port_offline() {
+        let tmp = tempdir().unwrap();
+        let mut settings = crate::config::ConfigStore::default_settings();
+        settings.quarantine_dir = tmp.path().join("quarantine");
+        settings.enable_dht = false;
+        settings.enable_lsd = false;
+        settings.enable_upnp = false;
+        settings.listen_port = 0;
+        settings.proxy_url = None;
+
+        let session = Session::new_with_opts(
+            tmp.path().to_path_buf(),
+            build_session_options(&settings, None, 0),
+        )
+        .await
+        .expect("TCP+uTP session should bind ephemeral ports");
+
+        assert!(session.listen_addr().is_some());
+        assert!(session.announce_port().is_some_and(|p| p > 0));
+        session.stop().await;
     }
 }
